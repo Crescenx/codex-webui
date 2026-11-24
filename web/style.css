@@ -1625,3 +1625,7 @@ dialog.workspace-dialog[open], #skills-dialog[open] { display: flex; flex-direct
 
 .permission-feedback { font-size: 12px; max-width: 320px; overflow-wrap: anywhere; }
 .auto-review-recovery p { overflow-wrap: anywhere; white-space: pre-wrap; }
+
+.host-badge{flex:none;border:1px solid var(--border-subtle);border-radius:4px;padding:2px 6px;font-size:12px;color:var(--text-secondary)}
+.project-name .project-host{display:block;font-size:11px;color:var(--text-secondary);font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.workspace-loading{padding:24px}.fleet-error{position:fixed;bottom:8px;left:16px;max-width:80vw;background:var(--bg-surface);padding:8px;border:1px solid var(--border-subtle);z-index:20}

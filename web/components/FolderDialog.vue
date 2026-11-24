@@ -4,6 +4,8 @@ import type { NewThreadOptions } from '../../shared/protocol.ts';
 import type { Directories } from '../api.ts';
 import { useViewer } from '../store.ts';
 const store = useViewer(), dialog = ref<HTMLDialogElement>();
+defineProps<{ mobile?: boolean }>();
+const emit = defineEmits<{ created: [] }>();
 const folders = ref<Directories>({ roots: [], path: null, directories: [] }), creating = ref(false), loading = ref(false), picking = ref(false);
 const location = ref(''), error = ref(''), fixedDirectory = ref(false);
 const options = ref<NewThreadOptions>(), model = ref(''), context = ref(false), optionsLoading = ref(false), optionsError = ref('');
@@ -58,7 +60,7 @@ async function create() {
   const valid = () => opened === controller && !opened?.signal.aborted;
   try {
     await store.createThread(folders.value.path, model.value ? { model: model.value, contextManagement: context.value && !contextReason.value } : undefined);
-    if (valid()) dialog.value?.close();
+    if (valid()) { dialog.value?.close(); emit('created'); }
   } catch (e) { if (valid()) error.value = e instanceof Error ? e.message : String(e); }
   finally { if (valid()) creating.value = false; }
 }
@@ -68,8 +70,8 @@ defineExpose({ show });
 <template>
   <dialog id="folder-dialog" class="workspace-dialog" ref="dialog" aria-labelledby="folder-title" @close="!dialog?.open && close()"><header class="dialog-header"><h2 id="folder-title">新建任务</h2><button type="button" class="quiet" aria-label="关闭" @click="dialog?.close()">关闭</button></header><div class="dialog-body">
     <template v-if="!fixedDirectory">
-    <p class="subtle">选择 Windows 本地文件夹，或浏览 WSL 中的项目。</p>
-    <button id="folder-native" class="primary" :disabled="picking || loading || creating" @click="pick">{{ picking ? '请在系统窗口中选择…' : '浏览本地文件夹…' }}</button>
+    <p class="subtle">{{ mobile || store.remote ? '浏览 ' + (store.hostName || '当前电脑') + ' 上的项目；任务在这台电脑执行。' : '选择 Windows 本地文件夹，或浏览 WSL 中的项目。' }}</p>
+    <button v-if="!mobile && !store.remote" id="folder-native" class="primary" :disabled="picking || loading || creating" @click="pick">{{ picking ? '请在系统窗口中选择…' : '浏览本地文件夹…' }}</button>
     <button v-if="picking" id="folder-cancel-pick" class="quiet" @click="close">取消选择，返回目录浏览</button>
     <form class="folder-location" @submit.prevent="show(location || undefined)">
       <label class="sr-only" for="folder-location">文件夹路径</label><input id="folder-location" v-model="location" placeholder="WSL 路径或 C:\Users\…" :disabled="picking || creating" autocomplete="off" spellcheck="false"><button class="quiet" :disabled="picking || creating || loading">前往</button>

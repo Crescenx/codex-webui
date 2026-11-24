@@ -31,6 +31,9 @@ test('Google model controls and native cache usage render in the shared UI',asyn
   await expect(page.locator('#effort option[value="high"]')).toHaveCount(1);
   await page.locator('#effort').selectOption('high');
   await expect(page.locator('#mode option[value="plan"]')).toHaveCount(1);
+  await expect(page.locator('#mode option[value="commander"]')).toHaveText('Commander · 指挥');
+  await page.locator('#mode').selectOption('commander');
+  await expect(page.locator('#plan-mode-note')).toHaveCount(0);
   await page.locator('#mode').selectOption('plan');
   await expect(page.locator('#plan-mode-note')).toContainText('只读');
   await page.locator('#goal-button').click();

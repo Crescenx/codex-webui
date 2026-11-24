@@ -5,7 +5,7 @@ import path from 'node:path';
 
 test('global restart loads new frontend assets and preserves each tab draft without replay', async ({ page, context }) => {
   const dir = await mkdtemp('/tmp/viewer-restart-ui-');
-  await cp(path.resolve('dist'), dir + '/static', { recursive: true });
+  await cp(path.resolve(process.env.VIEWER_TEST_STATIC_DIR || 'dist'), dir + '/static', { recursive: true });
   const index = await readFile(dir + '/static/index.html', 'utf8');
   const build = async (version: string) => {
     await writeFile(dir + '/version', version);
@@ -49,7 +49,7 @@ test('global restart loads new frontend assets and preserves each tab draft with
     await post(`/threads/${second.thread.id}/interrupt`);
     // A module-scope marker must be re-read, proving the Viewer itself was replaced.
     await build('after');
-    const mainSession = (await context.cookies()).find(c => c.name === 'viewer')!.value;
+    const mainSession = (await context.cookies()).find(c => c.name === `viewer_${new URL(app.origin).port}`)!.value;
     const otherContext = await page.context().browser()!.newContext();
     const independent = await otherContext.newPage();await independent.goto(app.launchUrl);
     await expect(independent.locator('#connection')).toHaveText('已连接');
@@ -60,7 +60,7 @@ test('global restart loads new frontend assets and preserves each tab draft with
     await expect(page.locator('#send')).toBeEnabled();
     const replacement = await boot();expect(replacement.instance).not.toBe(app.instance);expect(replacement.marker).toBe('after');expect(replacement.codexPid).not.toBe(pid);
     expect((await readFile(`/proc/${replacement.codexPid}/environ`,'utf8')).includes('VIEWER_RESTART_STATE=')).toBe(false);
-    expect((await context.cookies()).find(c => c.name === 'viewer')!.value).toBe(mainSession);
+    expect((await context.cookies()).find(c => c.name === `viewer_${new URL(app.origin).port}`)!.value).toBe(mainSession);
     await expect(independent.locator('#connection')).toHaveText('已连接');
     expect((await independent.request.get(app.origin + '/api/threads')).status()).toBe(200);
     await otherContext.close();

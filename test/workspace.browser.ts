@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
+const staticDir = process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined;
 
 test('desktop workspace keeps one navigation scroller, compact rows and reachable skill controls', async ({ page }, info) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'workspace-ux-'));
@@ -18,7 +19,7 @@ test('desktop workspace keeps one navigation scroller, compact rows and reachabl
     if (record && ['thread/read', 'thread/resume'].includes(method)) return { thread: record, model: 'mock', reasoningEffort: 'medium', approvalsReviewer: 'auto_review' };
     return original(method, params);
   };
-  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
+  const app = await serve({ staticDir, roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   try {
     await page.setViewportSize({ width: 1920, height: 1080 });

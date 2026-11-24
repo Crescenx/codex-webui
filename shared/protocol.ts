@@ -14,7 +14,24 @@ export function string(value: unknown): string {
 export type AsyncQuestion = { title: string; options?: string[] | null };
 export type FileUpdateChange = { path: string; kind: { type: 'add' | 'delete' } | { type: 'update'; move_path?: string | null }; diff: string };
 export type Item = { id: string; type: string; text?: string; content?: Obj[]; summary?: string[]; delivery?: 'async' | null; questions?: AsyncQuestion[] | null; command?: string; aggregatedOutput?: string; changes?: FileUpdateChange[]; status?: string; viewerState?: string; startedAt?: number; [key: string]: unknown };
-export type Settings = { model: string; effort: string | null; mode: 'default' | 'plan' };
+export type Mode = 'default' | 'plan' | 'commander';
+export const COMMANDER_MARKER = '<!-- viewer-mode:commander -->';
+export function modeLabel(mode: Mode | string | undefined, full = false): string {
+  if (mode === 'plan') return full ? 'Plan · 规划' : 'Plan';
+  if (mode === 'commander') return full ? 'Commander · 指挥' : 'Commander';
+  return full ? '普通 · 执行' : '普通';
+}
+export function modeFromCollaboration(value: unknown, fallback: Mode = 'default'): Mode {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return fallback;
+  const cm = value as Obj;
+  if (cm.mode === 'plan') return 'plan';
+  if (cm.settings && typeof cm.settings === 'object' && !Array.isArray(cm.settings)) {
+    const instructions = (cm.settings as Obj).developer_instructions;
+    return typeof instructions === 'string' && instructions.startsWith(COMMANDER_MARKER) ? 'commander' : 'default';
+  }
+  return cm.mode === 'default' ? 'default' : fallback;
+}
+export type Settings = { model: string; effort: string | null; mode: Mode; serviceTier?: string | null };
 export const goalLabels = { active: '进行中', paused: '已暂停', blocked: '受阻', usageLimited: '用量受限', budgetLimited: '预算耗尽', complete: '已完成', waiting_user: '等待用户', usage_limited: '用量受限', budget_limited: '预算耗尽' };
 export type ThreadGoal = { threadId: string; objective: string; status: keyof typeof goalLabels; tokenBudget: number | null; tokensUsed: number | null; timeUsedSeconds: number; createdAt: number; updatedAt: number };
 export type GoalUpdate = { objective?: string; status?: 'active' | 'paused'; tokenBudget?: number | null };
@@ -26,10 +43,10 @@ export function goalFrom(value: unknown, threadId: string): ThreadGoal | null {
       ['tokensUsed', 'timeUsedSeconds', 'createdAt', 'updatedAt'].some(k => !(k === 'tokensUsed' && g[k] === null) && (typeof g[k] !== 'number' || !Number.isFinite(g[k]) || Number(g[k]) < 0))) throw new Error('无效 Goal 数据');
   return g as ThreadGoal;
 }
-export type Model = { runtimeId?:RuntimeId; supportedModes?:string[]; model:string; displayName:string; supportedReasoningEfforts:{reasoningEffort:string}[]; defaultReasoningEffort:string; isDefault?:boolean; supportsExperimentalContext?:boolean | null };
+export type Model = { goalsInPlan?:boolean; runtimeId?:RuntimeId; supportedModes?:string[]; model:string; displayName:string; supportedReasoningEfforts:{reasoningEffort:string}[]; defaultReasoningEffort:string; serviceTiers?:{id:string;name:string;description:string}[]; defaultServiceTier?:string | null; isDefault?:boolean; supportsExperimentalContext?:boolean | null };
 export type NewThreadOptions = { models: Model[]; defaultModel: string; contextReason: string; configureAfterCreation?: boolean };
 export type Skill = { name:string; path:string; description:string; enabled:boolean; scope?:string };
-export type Turn = { id: string; status: string; items: Item[]; error?: unknown; operationId?: string };
+export type Turn = { id: string; status: string; items: Item[]; retryMessage?: string; error?: unknown; operationId?: string };
 export type TokenCounts = { totalTokens:number; inputTokens?:number; cachedInputTokens?:number; outputTokens?:number; reasoningOutputTokens?:number };
 export type TokenUsage = { last:TokenCounts; total?:TokenCounts; lastScope?:string; modelContextWindow?: number | null };
 export type RateWindow = { usedPercent: number; windowDurationMins?: number | null; resetsAt?: number | null };
@@ -51,7 +68,7 @@ export function usageFrom(result: Obj): Usage {
     ...(buckets && ('antigravity-google' in buckets || 'antigravity-external' in buckets) ? { antigravity: { google: group('antigravity-google'), external: group('antigravity-external') } } : {}),
     ...(result.runtimeErrors ? { errors: result.runtimeErrors as Record<string, string> } : {}) };
 }
-export type Thread = Partial<ReferenceData> & { id: string; cwd: string; readOnly?: boolean; autoReviewFailure?: AutoReviewFailure | null; nativeRuntime?: string; hybrid?: HybridInfo; agentState?: string; runtimeId?: RuntimeId; nativeSessionId?: string; capabilities?: RuntimeCapabilities; runtimeError?: string; executionUncertain?: boolean; parentThreadId?: string | null; source?: string | Obj; agentNickname?: string | null; agentRole?: string | null; projectRoot?:string; settings?:Settings; contextManagement?:boolean; approvalsReviewer?:'user'|'auto_review'; name?: string | null; preview?: string; updatedAt?: number; status?: { type: string; activeFlags?: string[] }; turns?: Turn[]; tokenUsage?: TokenUsage; goal?: ThreadGoal | null; goalError?: string };
+export type Thread = Partial<ReferenceData> & { nextSettings?:Settings; id: string; cwd: string; readOnly?: boolean; autoReviewFailure?: AutoReviewFailure | null; nativeRuntime?: string; hybrid?: HybridInfo; agentState?: string; runtimeId?: RuntimeId; nativeSessionId?: string; capabilities?: RuntimeCapabilities; runtimeError?: string; executionUncertain?: boolean; parentThreadId?: string | null; source?: string | Obj; agentNickname?: string | null; agentRole?: string | null; projectRoot?:string; settings?:Settings; contextManagement?:boolean; approvalsReviewer?:'user'|'auto_review'; name?: string | null; preview?: string; updatedAt?: number; status?: { type: string; activeFlags?: string[] }; turns?: Turn[]; tokenUsage?: TokenUsage; goal?: ThreadGoal | null; goalError?: string };
 export type Notice = { method: string; params: Obj };
 export type PendingRequest = { id: string; method: string; params: Obj; windows: boolean; windowsEvidence?:string[] };
 export function shortTitle(text: string): string {
@@ -119,18 +136,28 @@ export function reduceNotice(thread: Thread, n: Notice): void {
     }
   }
   if (n.method === 'thread/goal/updated' || n.method === 'thread/goal/cleared') {
-    thread.goal = n.method === 'thread/goal/cleared' ? null : goalFrom(p.goal, thread.id);
-    delete thread.goalError;
+    try {
+      let goal = n.method === 'thread/goal/cleared' || p.goal === null ? null : object(p.goal);
+      if (goal && thread.hybrid && goal.threadId === thread.hybrid.activeSessionId) goal = { ...goal, threadId: thread.id };
+      thread.goal = goalFrom(goal, thread.id);
+      delete thread.goalError;
+    } catch (error) {
+      thread.goalError = 'Goal 状态待同步：' + (error instanceof Error ? error.message : String(error));
+    }
   }
   if (n.method === 'thread/tokenUsage/updated') thread.tokenUsage = object(p.tokenUsage) as TokenUsage;
   if (n.method === 'thread/status/changed') thread.status = object(p.status) as Thread['status'];
   if(n.method==='thread/settings/updated') {
-    const s=object(p.threadSettings); const mode=object(s.collaborationMode || {}).mode;
-    thread.settings={model:string(s.model),effort:typeof s.effort==='string'?s.effort:null,mode:mode==='plan'?'plan':'default'};
+    const s=object(p.threadSettings);
+    thread.settings={...thread.settings,model:string(s.model),effort:typeof s.effort==='string'?s.effort:null,mode:modeFromCollaboration(s.collaborationMode,thread.settings?.mode),...(s.serviceTier===null || typeof s.serviceTier==='string'?{serviceTier:s.serviceTier}:{})};
     if(s.approvalsReviewer==='user' || s.approvalsReviewer==='auto_review')thread.approvalsReviewer=s.approvalsReviewer;
   }
   if (n.method === 'thread/name/updated' && (typeof p.threadName === 'string' || p.threadName === null)) thread.name = p.threadName;
   if (n.method === 'viewer/threadPreview' && typeof p.preview === 'string' && !thread.preview) thread.preview = p.preview;
+  if (n.method === 'error' && p.willRetry === true) {
+    const turn=thread.turns?.find(t=>t.id===p.turnId && t.status==='inProgress');
+    if(turn)turn.retryMessage=String(object(p.error||{}).message||'正在重试');
+  }
   if (n.method === 'turn/started' || n.method === 'turn/completed') {
     const incoming = object(p.turn) as Turn;
     thread.turns ??= [];
@@ -140,6 +167,7 @@ export function reduceNotice(thread: Thread, n: Notice): void {
     }
     if (previous) Object.assign(previous, incoming, { items:mergeItems(previous.items,incoming.items||[]) });
     else thread.turns.push({ ...incoming, items: incoming.items || [] });
+    if(previous && n.method==='turn/completed')delete previous.retryMessage;
     thread.status = { type: n.method === 'turn/started' ? 'active' : 'idle' };
     thread.updatedAt = Date.now() / 1000;
   }
@@ -152,6 +180,7 @@ export function reduceNotice(thread: Thread, n: Notice): void {
   }
   if (n.method === 'item/started' || n.method === 'item/completed') {
     const item = { ...object(p.item), viewerState:n.method==='item/started'?'running':'completed' } as Item;
+    if(item.type!=='userMessage')delete turn.retryMessage;
     if(n.method==='item/started') item.startedAt=Date.now();
     turn.items=mergeItems(turn.items,[item]);
   } else if (typeof p.delta === 'string') {
@@ -161,6 +190,7 @@ export function reduceNotice(thread: Thread, n: Notice): void {
       turn.items.push(item);
     }
     if (!item) return;
+    delete turn.retryMessage;
     // Stable identities let displays reuse unchanged history without serializing it.
     item = { ...item, ...(item.summary ? { summary: item.summary.slice() } : {}) };
     turn.items[turn.items.findIndex(i => i.id === item!.id)] = item;

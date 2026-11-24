@@ -3,11 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
+const staticDir = process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined;
 
 test('running composer can queue or interrupt, preserves failed drafts and fits widescreen',async({page})=>{
   const dir=await mkdtemp('/tmp/viewer-steer-ui-');
   const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
-  const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
+  const app=await serve({staticDir,roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
   try {
     await page.setViewportSize({width:1280,height:900});await page.goto(app.launchUrl);
     await page.locator('#welcome-new').click();await page.locator('.folder').filter({hasText:dir}).click();await page.locator('#folder-select').click();

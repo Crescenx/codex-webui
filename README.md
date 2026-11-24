@@ -2,13 +2,15 @@
 
 Windows 浏览器里的本地 Codex 工作台；Node.js 和 `codex app-server` 都运行在 WSL，不需要 Codex Desktop。
 
+双电脑可使用[统一工作台与代理优先启动](docs/two-host-workstation.md)：Windows 验证代理后启动 WSL，任一 Viewer 聚合两机项目和会话，执行与数据留在所属机器。远端文件通过 WSL SSHFS 和 Windows UNC 访问；文件菜单支持本机打开、复制 Windows 路径和发送到另一台电脑。
+
 支持 Codex 与可选的 Antigravity Rust app-server 共存。同一模型菜单选择后端，切换时复用各自原生会话并增量交付历史。旧 ACP 接入已移除；旧 `antigravity:` 会话保留历史，新后端使用 `agy:` 身份。
 
 ### 接入 Antigravity
 
 先在相邻 `../antigravity-acp-exoskeleton` 构建后端。Viewer 自动查找 `target/release/antigravity-app-server`、`target/debug/antigravity-app-server`，最后兼容旧 `target/debug/antigravity-harness`；也可用 `VIEWER_AGY_BINARY` 指定明确的二进制路径。未安装时继续使用 Codex。
 
-原生 runtime 使用 App 2.24.0 的 `language_server`，由后端严格校验哈希。`AGY_APP_CORE_BINARY` 默认指向 `~/.local/opt/antigravity-app/2.24.0/language_server`。Viewer 将后端状态固定在自己的数据目录 `antigravity-app-server/`；`AGY_APP_AUTH_HOME` 默认是该目录下的 `app-auth/`，独立标题进程共享认证目录，但使用自己的临时会话目录。首次使用须按后端 README 完成原生 `--login`，登录与 Viewer 使用相同的认证目录。旧 `AGY_EXTERNAL_BINARY`、`AGY_PERSONAL_CREDENTIALS` 和 API key 不再用于模型执行。
+原生 runtime 优先使用 `~/.local/opt/antigravity-app/2.33.0/language_server`，也支持仅安装 2.24.0 的环境。用 `AGY_APP_CORE_BINARY` 可指定内核，后端会校验哈希。含新版工具记录的会话需使用 2.33.0 恢复。Viewer 将后端状态固定在自己的数据目录 `antigravity-app-server/`；`AGY_APP_AUTH_HOME` 默认是该目录下的 `app-auth/`，独立标题进程共享认证目录，但使用自己的临时会话目录。首次使用须按后端 README 完成原生 `--login`，登录与 Viewer 使用相同的认证目录。旧 `AGY_EXTERNAL_BINARY`、`AGY_PERSONAL_CREDENTIALS` 和 API key 不再用于模型执行。
 
 旧 SDK 创建的 `agy:` 会话保留为只读历史，不尝试续跑；界面提示新建会话。新 App core 会话支持原生恢复。构建和配置更新不会自动重启正在运行的 Viewer。
 
@@ -61,7 +63,7 @@ Git 只保存源码和文档。Viewer 的会话设置、Watchdog、附件、引�
 
 - 数学宏随材料上下文渲染：从当前会话先前的用户文本、成功工具输出中提取 `\newcommand`、`\renewcommand`、`\providecommand`、`\DeclareMathOperator` 和简单 `\def` / `\gdef` 声明，按出现顺序建立每条回复的默认宏环境；不自动读取文件，不跨会话共享，也不让后续定义改变旧回复。公式内显式定义优先，缓存包含宏上下文。未知宏或 KaTeX 不支持的语法保留公式源码并在悬停时说明原因，不猜测数学含义；不支持完整 LaTeX 文档编译、任意宏包或带默认可选参数的 `\newcommand`。
 - GFM Markdown、表格、代码和 KaTeX。行内公式支持 `$…$` / `\(…\)`，独立公式支持 `$$…$$` / `\[…\]`；代码和链接地址不按括号公式解析。未闭合的括号公式先显示原文，闭合后排版；分隔符扫描上限 32768 字符，超长输入退回文本。不注入模型提示词，不改写历史。完整回复的“复制 Markdown”保留原文；“复制代码”复制整块纯代码。代码块内选区仅复制选中文字，保留缩进和换行，不添加围栏；跨正文选择时完整覆盖的代码块保留原始围栏，部分覆盖只复制所选代码。公式、行内代码和链接保留原始源码分隔符；普通文本不补回粗体等标记。
-- 文件选择、拖放、截图粘贴；PNG/JPEG/WebP 显示缩略图并通过 `localImage` 发送，其他文件通过 WSL 文件路径交给 Codex。不自动运行上传内容。每轮最多 10 个、单文件 25 MiB、总空间 512 MiB。
+- 文件选择、拖放和截图粘贴支持两个后端。图片直接作为视觉输入。每条消息合计 64 KiB 以内的 UTF-8 文本可随消息送达；其余附件保留原件，智能体可用 `viewer_agents.read_attachment` 按偏移读取，也可按页读取 PDF 的文本层。相同内容的上传在支持硬链接的磁盘上共用一份正文。连续粘贴按所属电脑和会话排队，失败项可手动重试。
 - 单次批准、拒绝、取消、问题回答，并独立显示审批原因和操作范围。检测到 Windows 路径或程序的审批会显示命中依据，并在卡片上一次确认，不再弹出第二个确认窗口；“持续授权选项”按 Codex 提供的范围显示本会话授权、保存命令前缀规则或主机网络规则；保存规则跨会话生效，界面会显示具体前缀或主机。后端只接受当前请求提供的选项，不接受浏览器自拟规则。多行 Python 等原始命令不会因 JSON 换行转义而被误判。
 - Windows 互操作保留。**这是审批提示，不是 Windows 隔离沙箱**；命令间接调用或其他路径表示不一定被识别。`--root` 和系统选择器确认的项目目录限定 UI 可选范围，不等于限制模型读取范围。真正的执行边界由 Codex/WSL 决定。
 - 每轮使用 `workspaceWrite`、`on-request`、默认禁止网络；创建、恢复和开始每轮前，读取该项目的有效 Codex 配置并显式传入审批审查方式（例如 `auto_review`），避免旧会话继续保留人工审批。已加载会话忽略恢复参数时，调用 `thread/settings/update` 并读回确认；运行中的轮次通过 `turn/settings/update` 更新后续步骤，已经捕获的步骤及待审批请求仍保留原方式。输入区显示 Codex 返回的实际审批方式。保存包含整段 shell 脚本的规则只匹配该脚本，内容变化仍可能询问。不使用 unrestricted/danger-full-access。既有 MCP 工具仍可能拥有独立权限，不能把 WebUI 当成整个主机的安全边界。
@@ -71,8 +73,8 @@ Git 只保存源码和文档。Viewer 的会话设置、Watchdog、附件、引�
 ## 日常操作
 
 - 底部额度栏可点“重置额度”，核对剩余重置卡后，再点“确认使用 1 张重置卡”。沿用 Codex 原生额度重置，结果与剩余次数同步到各标签页；请求失败不自动重试，再次确认沿用同一次请求，避免重复使用重置卡。对话、草稿和项目文件保留。
-- 界面仅面向桌面宽屏，不再维护窄屏或移动端适配。布局为项目列表、左侧 Watchdog、主对话、右侧 Subagents；两侧面板独立滚动，可折叠并记住选择。
-- 主智能体可通过 MCP 派发 Codex 子任务，独立副本中的结果自动回传，采用修改由主智能体决定。跨后端切换入口已移除。
+- 桌面界面面向宽屏，保留项目列表、Watchdog、主对话与 Subagents；手机使用独立的会话列表与单栏对话，优先支持 Android Chrome。
+- 主智能体可通过 MCP 派发 Codex 子任务，独立副本中的结果自动回传，采用修改由主智能体决定。空闲且没有子任务的普通会话可先选另一后端，发送时才启用。在模型菜单中切换时，思考强度和速度会对齐目标模型支持的档位，切回时恢复此前的选择。
 - 子任务副本不设文件数或总容量门槛；文件按流计算哈希，优先克隆文件，文件系统不支持时直接复制。`.runs` 运行历史和虚拟环境等缓存不进入新副本，实际任务数据仍保留；旧副本已纳入基线的历史文件继续正常比较。合并回写使用磁盘载荷和可恢复日志，避免把大文件嵌入 JSON 或整块载入 Viewer 内存。
 - Subagents 按父子层级显示当前对话的派发任务、状态和最近输出。点击节点在右侧查看完整只读记录，主对话与草稿保持原位；原生子代理保持只读，Viewer 派发的子任务支持追加、停止和审批。现有 SSE 即时更新，面板可见且有任务执行时每两秒补查只读记录；磁盘尚未保存的输出只能在收到实时事件后显示。读取失败保留已有内容，可重试；刷新和重连恢复层级，不恢复或修改子代理配置。
 
@@ -107,6 +109,27 @@ Git 只保存源码和文档。Viewer 的会话设置、Watchdog、附件、引�
 - 外部网页链接显示域名，悬停／聚焦显示完整 URL 并可复制；不自动访问网页获取摘要。系统通知只有用户主动授权且页面隐藏时才发送，刷新不重复提醒。
 
 历史仍由 Codex 管理。上传副本保存到 `~/.local/share/codex-viewer/attachments`（尊重 `XDG_DATA_HOME`，也可指定 `--data-dir`），30 天后自动删除，仅删除本应用命名的上传副本；原文件不受影响，旧任务附件届时可能无法再次读取。文本草稿保存在此浏览器 localStorage，附件草稿仅保存在当前页面内存；手动刷新前请先发送附件。“重启整个后端”的自动刷新使用各标签页独立的 sessionStorage 临时保留草稿及附件，恢复后清除该临时副本。
+
+## 手机界面
+
+首次打开时，窄于 1024px 的视口使用手机界面；`?ui=mobile` 和 `?ui=desktop` 可明确选择，旋转屏幕不会切换界面。手机沿用暖深色阅读主题，支持新建、图片与文件附件、流式回复、提问、审批、停止和排队追加；Enter 换行，模型／思考强度／Plan／审批方式从“会话设置”打开。
+
+手机继续聚合现有电脑，链接保留机器与会话身份；桌面和手机控制同一个原生会话。草稿仍留在各自浏览器，按电脑隔离。文件引用可预览、下载到手机或发送至另一台电脑，不触发电脑上的系统打开。下载由文件所属电脑流式提供，两台后端均须更新，且继续遵循现有目录授权。
+
+Tailscale HTTPS 入口使用现有服务的 `--public-origin https://<本机的 MagicDNS 域名>` 参数。此配置只允许该浏览器来源，不改变 loopback 监听、节点凭据或 SSH 连接；HTTPS 登录 Cookie 使用 Secure。通过 Tailscale Serve 转发本机 Viewer 端口时，应保留既有 TCP SSH 配置。`public-origin` 不配置时维持现有本机入口；更改代码或构建不会自动重启服务、发布 HTTPS 或更新另一台电脑。
+
+也可在 Viewer 数据目录的 `public-origin.json` 保存 `{"publicOrigin":"https://<本机的 MagicDNS 域名>"}`。每次启动及现有空闲自重启都会重新读取，显式 CLI 参数优先；无需为应用此配置强制停止任务。
+
+手机首次通过 HTTPS 启动链接登录后，在 Android Chrome 菜单选择“安装并创建快捷方式 → 安装”。安装清单使用固定身份、无 token 的启动地址、独立窗口和 192／512 图标；只有清单与两张图标允许未登录读取，页面及 API 继续需要登录。没有离线缓存或自动排队执行。
+
+候选页面可独立构建和验证，避免提前覆盖运行服务的页面资源：
+
+```sh
+npm run build -- --outDir .tmp/mobile-dist
+VIEWER_TEST_STATIC_DIR="$PWD/.tmp/mobile-dist" npx playwright test test/mobile.browser.ts
+```
+
+浏览器测试覆盖双机同 ID 隔离、桌面与手机互通、审批、附件及产物下载；视口模拟不能证明 Android 真机软键盘、锁屏和 Tailscale 全链路已验收。
 
 ## 验证
 
@@ -161,6 +184,8 @@ npm run shortcut:install
 ```
 
 桌面和 Windows 开始菜单会出现 **Codex Viewer**。双击会启动对应 WSL 发行版和服务，等待就绪，读取最新登录链接并打开默认浏览器；无需复制链接。重复打开不会重启正在运行的任务，也不会重复创建后台驻留进程。WSL 中也可以运行 `npm run open`；`node scripts/open.ts --check` 仅检查服务就绪，不打开浏览器。
+
+修复已有入口可运行 `npm run shortcut:install -- --replace`，只替换描述匹配的 Viewer 快捷方式。入口加载用户登录 shell 的环境，以便找到 Windows PowerShell 7。
 
 浏览器标签、收藏夹、侧栏、通知和 Windows 快捷方式共用 `c/` 标志。原图保存在 `web/assets/logo-source.png`；`node scripts/icons.mjs` 用已有 Chromium 生成 PNG 和包含 16–256 px 的 ICO，`npm run shortcut:install -- --icon-only` 只更新现有 Viewer 快捷方式的图标。Windows 图标副本保存在本机 `%LOCALAPPDATA%\Codex Viewer\icon.ico`，WSL 未启动时也能显示。
 

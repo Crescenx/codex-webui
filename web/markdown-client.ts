@@ -8,7 +8,7 @@ type Job={id:number;key:string;source:string;threadId?:string;context:MarkdownCo
 const queued=new Map<string,Job>();
 const owners=new Set<string>();
 let active:Job|undefined;
-export function markdownContextKey(mathDefinitions?:MathDefinitions){return JSON.stringify([materialVault(),materialVaultRoot(),mathDefinitions||{}]);}
+export function markdownContextKey(mathDefinitions?:MathDefinitions,apiBase='/api'){return JSON.stringify([materialVault(),materialVaultRoot(),mathDefinitions||{},apiBase]);}
 function pump(){
   if(active||!queued.size)return;
   if(!worker){
@@ -38,11 +38,11 @@ export function cancelMarkdown(key:string){
   cancelJob(key);owners.delete(key);
   if(!owners.size){worker?.terminate();worker=undefined;active=undefined;}
 }
-export function renderMarkdownAsync(key:string,source:string,threadId?:string,mathDefinitions?:MathDefinitions):Promise<Rendered>{
+export function renderMarkdownAsync(key:string,source:string,threadId?:string,mathDefinitions?:MathDefinitions,apiBase='/api'):Promise<Rendered>{
   cancelJob(key);owners.add(key);
   const id=++sequence;
   return new Promise((resolve,reject)=>{
-    queued.set(key,{id,key,source,threadId,context:{vault:materialVault(),vaultRoot:materialVaultRoot(),mathDefinitions},resolve,reject});
+    queued.set(key,{id,key,source,threadId,context:{vault:materialVault(),vaultRoot:materialVaultRoot(),mathDefinitions,apiBase},resolve,reject});
     try{pump();}catch(error){queued.delete(key);reject(error);}
   });
 }

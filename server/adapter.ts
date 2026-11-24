@@ -1,17 +1,20 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { createInterface } from 'node:readline';
 import { object, string } from '../shared/protocol.ts';
 import type { Obj } from '../shared/protocol.ts';
+import { waitForProxy } from './proxy-ready.ts';
 
 export class AppServer extends EventEmitter {
   child?: ChildProcessWithoutNullStreams;
+  viewerImageRefs=false;
   private next = 0;
   private pending = new Map<number, { resolve: (v: Obj) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private starting?: Promise<void>;
   private restarting?: Promise<void>;
-  private buffer = '';
   private closed = false;
+  private launchAbort = new AbortController();
   constructor(privateOptions: { command?: string; args?: string[]; cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
     super(); this.options = privateOptions;
   }
@@ -30,26 +33,20 @@ export class AppServer extends EventEmitter {
     try { await this.starting; } catch (error) { this.child?.kill(); this.starting = undefined; throw error; }
   }
   private async launch(): Promise<void> {
-    this.buffer = '';
     const args = [...(this.options.args || ['app-server', '--listen', 'stdio://']), ...(this.launchOptions.args || [])];
     const env = { ...(this.options.env || process.env) };
     // Internal client credentials belong to one app-server, never incidental parent processes or forked workers.
-    for (const key of ['VIEWER_WATCHDOG_URL','VIEWER_WATCHDOG_TOKEN','VIEWER_VAULT_LOG_URL','VIEWER_VAULT_LOG_TOKEN','VIEWER_REFERENCES_URL','VIEWER_REFERENCES_TOKEN','VIEWER_AGENTS_URL','VIEWER_AGENTS_TOKEN']) delete env[key];
+    for (const key of ['VIEWER_RESTART_STATE','VIEWER_RESTART_STATE_FILE','VIEWER_WATCHDOG_URL','VIEWER_WATCHDOG_TOKEN','VIEWER_VAULT_LOG_URL','VIEWER_VAULT_LOG_TOKEN','VIEWER_REFERENCES_URL','VIEWER_REFERENCES_TOKEN','VIEWER_CONTEXT_URL','VIEWER_CONTEXT_TOKEN','VIEWER_AGENTS_URL','VIEWER_AGENTS_TOKEN']) delete env[key];
     Object.assign(env,this.launchOptions.env);
+    delete env.VIEWER_RESTART_STATE; delete env.VIEWER_RESTART_STATE_FILE;
+    await waitForProxy(env, this.launchAbort.signal, message => this.emit('diagnostic', message));
+    if (this.closed) throw new Error('App Server stopped');
     const child = spawn(this.options.command || 'codex', args, {
       cwd: this.options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
     });
     this.child = child;
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      if (this.child !== child) return;
-      this.buffer += chunk;
-      if (this.buffer.length > 32_000_000) { child.kill(); return; }
-      let end: number;
-      while ((end = this.buffer.indexOf('\n')) >= 0) {
-        const line = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
-        if (line.trim()) this.receive(line);
-      }
+    createInterface({input:child.stdout,crlfDelay:Infinity}).on('line',line=>{
+      if(this.child===child && line.trim())this.receive(line);
     });
     // Drain diagnostics without persisting or forwarding native stderr.
     child.stderr.resume();
@@ -62,7 +59,8 @@ export class AppServer extends EventEmitter {
     };
     child.once('error', failed);
     child.once('exit', () => failed(new Error('Codex process exited; previous actions will not be replayed')));
-    await this.raw('initialize', { clientInfo: { name: 'codex_viewer', title: 'Codex Viewer', version: '0.2.0' }, capabilities: { experimentalApi: true, optOutNotificationMethods: ['native/event'] } });
+    const handshake=await this.raw('initialize', { clientInfo: { name: 'codex_viewer', title: 'Codex Viewer', version: '0.2.0' }, capabilities: { experimentalApi: true, optOutNotificationMethods: ['native/event'] } });
+    this.viewerImageRefs=handshake.viewerImageRefs===true;
     this.send({ method: 'initialized' });
     this.emit('online');
   }
@@ -100,6 +98,7 @@ export class AppServer extends EventEmitter {
   restart(): Promise<void> {
     if (this.closed) return Promise.reject(new Error('App Server stopped'));
     if (this.restarting) return this.restarting;
+    if (this.starting && !this.child) return this.starting;
     const job = (async () => {
       const child = this.child;
       if (child) await new Promise<void>(resolve => {
@@ -116,5 +115,5 @@ export class AppServer extends EventEmitter {
     void job.finally(() => { if (this.restarting === job) this.restarting = undefined; }).catch(() => {});
     return job;
   }
-  stop() { this.closed = true; this.child?.kill(); }
+  stop() { this.closed = true; this.launchAbort.abort(); this.child?.kill(); }
 }

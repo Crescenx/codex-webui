@@ -9,6 +9,7 @@ import { runtimeName } from '../../shared/runtime.ts';
 import { useViewer } from '../store.ts';
 import { installCopy } from '../render.ts';
 import { installLinks } from '../links.ts';
+import { fileActionsKey } from '../file-actions.ts';
 import { createMermaidRenderer, mermaidKey } from '../mermaid.ts';
 import { groupReasoning, groupTraces, traceRows, itemView, messageSource, searchableText, transcriptMemoryKey, type TranscriptRow } from '../transcript.ts';
 import MessageBody from './MessageBody.vue';
@@ -20,8 +21,15 @@ import ReferenceCard from './ReferenceCard.vue';
 import { referenceCategory, referenceSelectable } from '../../shared/references.ts';
 import { createMathContextIndex } from '../math-context.ts';
 const emit = defineEmits<{ new: []; find: [] }>();
-const props = defineProps<{ thread?: DeepReadonly<Thread>; readonly?: boolean; searchInSidebar?:boolean }>();
+const props = defineProps<{ thread?: DeepReadonly<Thread>; readonly?: boolean; searchInSidebar?:boolean; mobile?: boolean }>();
 const store = useViewer(), current = computed(() => props.readonly ? props.thread : store.current.value);
+const fileActions = inject(fileActionsKey, undefined);
+const pendingOutput=computed(()=>{
+  const thread=current.value,turn=thread?.turns?.at(-1);
+  if(!thread||turn?.status!=='inProgress')return;
+  if(turn.retryMessage)return runtimeName(thread)+' 正在重试连接 · '+turn.retryMessage;
+  if(turn.items.every(item=>item.type==='userMessage'))return runtimeName(thread)+' 已接收，正在等待首次输出…';
+});
 const threadId = computed(() => current.value?.id || (props.readonly ? store.state.selectedAgentId : store.state.currentId));
 const targetTurn = computed(() => props.readonly ? '' : store.state.targetTurn);
 const targetItem = computed(() => props.readonly ? '' : store.state.targetItem);
@@ -230,7 +238,10 @@ function keys(event: KeyboardEvent) {
 }
 onMounted(() => {
   removeCopy = installCopy(conversation.value!);
-  removeLinks = installLinks(conversation.value!, () => threadId.value || undefined, store.report, store);
+  removeLinks = installLinks(conversation.value!, () => threadId.value || undefined, store.report, {
+    preview: store.preview, openFile: store.openFile, revealFile: store.revealFile,
+    remote: store.remote, hostName: store.hostName, ...fileActions,
+  });
   viewerDocument().addEventListener('selectionchange', hold); viewerDocument().addEventListener('focusin', hold); viewerDocument().addEventListener('keydown', keys);
   let width = reading.width;
   resize = new ResizeObserver(() => {
@@ -251,8 +262,8 @@ defineExpose({openSearch});
 <template>
   <div v-if="threadId" :class="searchInSidebar?'conversation-search-portal':'conversation-tools'" data-copy-ignore>
     <span v-if="!searchInSidebar && !readonly && store.state.hydrating" class="subtle" role="status">正在同步历史…</span>
-    <button v-if="!searchOpen && !searchInSidebar" type="button" class="quiet conversation-find" @click="openSearch">查找对话</button>
-    <div v-if="!readonly && store.draft.value?.catalog.capabilities?.references?.snapshot" class="conversation-reference-actions">
+    <button v-if="!mobile && !searchOpen && !searchInSidebar" type="button" class="quiet conversation-find" @click="openSearch">查找对话</button>
+    <div v-if="!mobile && !readonly && store.draft.value?.catalog.capabilities?.references?.snapshot" class="conversation-reference-actions">
       <button type="button" class="quiet" :aria-pressed="selecting" @click="selecting=!selecting;selectedRecords=new Set()">{{ selecting?'取消多选':'选择转发' }}</button>
       <button type="button" class="quiet" :disabled="!store.draft.value?.catalog.capabilities?.references?.session" :title="store.draft.value?.catalog.capabilities?.references?.reason" @click="referenceDialog?.showSession(threadId)">引用此 Session 到…</button>
     </div>
@@ -289,6 +300,7 @@ defineExpose({openSearch});
       </div>
     </div>
   </div>
+  <div v-if="pendingOutput" role="status" class="muted">{{ pendingOutput }}</div>
   <button :id="readonly ? 'agent-latest' : 'latest'" class="quiet latest" :hidden="follow" @click="latest">↓ 回到最新</button>
   <ReferenceDialog v-if="!readonly" ref="referenceDialog" />
 </template>

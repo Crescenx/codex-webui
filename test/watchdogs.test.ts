@@ -355,6 +355,8 @@ test('MCP deletes only current-session watchdogs, including during scheduled che
 
 test('scheduler uses native MCP thread scope, waits for idle, restores settings and preserves edits during a run',async()=>{
   const dir=await mkdtemp('/tmp/watchdog-http-'),adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+  const native=adapter.call.bind(adapter),restores:Obj[]=[];
+  adapter.call=async(method,params={})=>{if(method==='thread/settings/update' && params.collaborationMode)restores.push(params);return native(method,params);};
   const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
   try {
     const login=await fetch(app.launchUrl,{redirect:'manual'}),cookie=login.headers.get('set-cookie')!.split(';')[0];
@@ -362,7 +364,7 @@ test('scheduler uses native MCP thread scope, waits for idle, restores settings 
     const {thread:t}=await http('/threads',{cwd:dir});await http('/threads/'+t.id+'/name',{name:'监控会话'});
     const tool=(name:string,args:Obj={},id=t.id)=>adapter.call('mock/watchdog',{threadId:id,name,arguments:args});
     const read=async()=>((await http('/watchdogs')).data as Watchdog[]);
-    await http('/threads/'+t.id+'/turns',{text:'hold-tool',attachments:[],settings:foreground});
+    await http('/threads/'+t.id+'/turns',{text:'hold-tool',attachments:[],settings:{...foreground,serviceTier:'priority'}});
     const result=await tool('watchdog_create',{name:'上下文监控',prompt:'watchdog-hold',intervalMinutes:60});const a=result.watchdog as Watchdog;
     assert.equal(a.model,foreground.model);assert.equal(a.effort,foreground.effort);assert.ok(a.nextRunAt!>Date.now()+3500000);
     const {watchdog:b}=await http('/watchdogs',{threadId:t.id,...config});
@@ -373,14 +375,17 @@ test('scheduler uses native MCP thread scope, waits for idle, restores settings 
     assert.equal((await read()).find(w=>w.id===b.id)?.running,false);
     const runs=async()=>((await http('/watchdogs/'+a.id+'/runs')).data as WatchdogRun[]);
     const run=(await until(runs,rows=>!!rows[0]?.turnId))[0];assert.equal(run.config.prompt,'watchdog-hold');
+    assert.equal((await adapter.call('thread/resume',{threadId:t.id})).serviceTier,'priority');
+    await adapter.call('thread/settings/update',{threadId:t.id,serviceTier:'default'});
     await assert.rejects(tool('watchdog_create',{name:'recursive',prompt:'x',intervalMinutes:1}),/不能创建或修改/);
     const liveA=(await read()).find(w=>w.id===a.id)!;
     await http('/watchdogs/'+a.id,{...config,prompt:'改后的检查指令',revision:liveA.revision});
     await adapter.call('mock/release',{threadId:t.id,turnId:run.turnId});
     const completed=await until(read,rows=>rows.find(w=>w.id===b.id)?.state==='completed');
     assert.equal(completed.find(w=>w.id===a.id)?.state,'enabled');assert.equal(completed.find(w=>w.id===a.id)?.prompt,'改后的检查指令');
-    const settings=await adapter.call('thread/resume',{threadId:t.id});assert.equal(settings.model,foreground.model);assert.equal(settings.reasoningEffort,foreground.effort);
-    const final=await http('/threads/'+t.id);assert.deepEqual(final.thread.settings,foreground);
+    const settings=await adapter.call('thread/resume',{threadId:t.id});assert.equal(settings.model,foreground.model);assert.equal(settings.reasoningEffort,foreground.effort);assert.equal(settings.serviceTier,'default');
+    assert.ok(restores.length>=2);assert.ok(restores.every(params=>!Object.hasOwn(params,'serviceTier')),'restoring model settings must preserve externally selected speed');
+    const final=await http('/threads/'+t.id);assert.deepEqual(final.thread.settings,{...foreground,serviceTier:'default'});
     const {thread:other}=await http('/threads',{cwd:dir});
     await assert.rejects(tool('watchdog_control',{id:a.id,revision:completed.find(w=>w.id===a.id)!.revision,action:'delete'},other.id),/当前会话/);
     const forbidden=await fetch(app.origin+'/internal/watchdogs',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});assert.equal(forbidden.status,401);

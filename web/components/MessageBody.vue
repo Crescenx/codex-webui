@@ -6,6 +6,7 @@ import { clearRendered, renderInto } from '../render.ts';
 import { cancelMarkdown, markdownContextKey, renderMarkdownAsync } from '../markdown-client.ts';
 import { mermaidKey, type DiagramView } from '../mermaid.ts';
 import { transcriptMemoryKey } from '../transcript.ts';
+import { viewerKey } from '../store.ts';
 import type { MathDefinitions } from '../../shared/tex-macros.ts';
 const props = defineProps<{ source: string; markdown: boolean; threadId?: string; itemKey?: string; complete?: boolean; mathDefinitions?: MathDefinitions }>();
 const emit = defineEmits<{ copy: [text: string]; layout: [element?: HTMLElement] }>();
@@ -13,6 +14,8 @@ const body = ref<HTMLElement>();
 const painted = ref(false);
 const mermaid = inject(mermaidKey)!;
 const memory = inject(transcriptMemoryKey);
+const store = inject(viewerKey);
+const apiBase = () => store?.apiUrl('') || '/api';
 const diagrams = new Map<string, DiagramView>();
 const owner=crypto.randomUUID();
 let timer: ReturnType<typeof setTimeout> | undefined, nextRenderAt = 0, pending = false, rendering=false, generation=0, disposed=false;
@@ -28,8 +31,8 @@ async function paint() {
   const version=generation,source=props.source,threadId=props.threadId,complete=!!props.complete;
   const current=()=>!disposed&&generation===version&&!selecting();
   try{
-  const key=JSON.stringify([threadId,props.itemKey||owner,markdownContextKey(props.mathDefinitions)]);
-  const load=()=>renderMarkdownAsync(owner,source,threadId,props.mathDefinitions);
+  const key=JSON.stringify([threadId,props.itemKey||owner,markdownContextKey(props.mathDefinitions,apiBase())]);
+  const load=()=>renderMarkdownAsync(owner,source,threadId,props.mathDefinitions,apiBase());
   const rendered = memory ? await memory.render(key,source,load,complete) : await load();
   if(!current()){if(!disposed)pending=true;return;}
   body.value.removeAttribute('title');

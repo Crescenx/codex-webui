@@ -100,7 +100,9 @@ test('managed Codex snapshots preserve local settings and drafts and gate sends 
     h.emit({method:'viewer/hybridChanged',seq:10,params:{threadId:'a',thread:next}});
     assert.equal(h.store.current.value?.runtimeId,'codex');assert.equal(h.store.draft.value?.text,'retain my draft');
     assert.equal(h.store.draft.value?.desired?.model,'codex-choice');assert.equal(h.store.draft.value?.dirty,true);assert.equal(h.store.canSend.value,false);
-    h.emit({method:'viewer/hybridChanged',seq:11,params:{threadId:'a',thread:{...next,hybrid:{...next.hybrid,locked:false}}}});await tick();
+    const history=h.store.current.value?.turns;
+    h.emit({method:'viewer/hybridMetadata',seq:11,params:{threadId:'a',thread:{...next,hybrid:{...next.hybrid,locked:false}}}});await tick();
+    assert.equal(h.store.current.value?.turns,history);
     assert.equal(h.store.canSend.value,true);
   }finally{h.store.dispose();}
 });
@@ -278,7 +280,7 @@ test('401 stops SSE and further requests, marks login expired and retains the dr
   }
 });
 
-test('metadata refresh preserves loaded pages and an independent pagination request', async () => {
+test('metadata refresh queues pagination without cancelling it or replacing its cursor and loaded pages', async () => {
   const h = setup('page2');
   try {
     await tick();
@@ -288,12 +290,48 @@ test('metadata refresh preserves loaded pages and an independent pagination requ
     h.emit({ method: 'turn/completed', params: { threadId: 'a', turn: { id: 'done', status: 'completed', items: [] } }, seq: 1 });
     await tick();
     const last = h.store.loadThreads(true);
+    assert.equal(h.pending.length, 2, 'pagination waits for the current metadata HTTP read');
+    assert.equal(h.store.state.moreLoading, true);
+    h.pending[1].job.resolve({ data: [thread('new'), thread('a')], nextCursor: 'obsolete-head' }); await tick();
     assert.equal(h.pending[2].path, '/threads?cursor=page3');
     h.pending[2].job.resolve({ data: [thread('e')], nextCursor: null }); await last;
-    h.pending[1].job.resolve({ data: [thread('new'), thread('a')], nextCursor: 'obsolete-head' }); await tick();
     assert.deepEqual([...h.store.state.ids].sort(), ['a', 'b', 'c', 'd', 'e', 'new']);
     assert.equal(h.store.state.cursor, null);
     assert.ok(h.pending.slice(1).every(p => !p.signal?.aborted));
+  } finally { h.store.dispose(); }
+});
+
+test('offline invalidation drops queued pagination and releases the reader for a fresh epoch', async () => {
+  const h = setup('page2');
+  try {
+    await tick(); h.held.add('/threads');
+    const refresh = h.store.loadThreads(), more = h.store.loadThreads(true);
+    assert.equal(h.pending.length, 1);
+    h.emit({ method: 'viewer/offline', params: {}, seq: 1 });
+    assert.equal(h.pending[0].signal?.aborted, true);
+    h.pending[0].job.resolve({ data: [thread('stale')], nextCursor: 'stale-cursor' });
+    await Promise.all([refresh, more]);
+    assert.equal(h.calls.includes('/threads?cursor=page2'), false);
+    assert.equal(h.store.state.entities.stale, undefined);
+    assert.equal(h.store.state.moreLoading, false);
+    h.emit({ method: 'viewer/resync', params: { online: true }, seq: 0 }, 'two'); await tick();
+    assert.equal(h.pending.length, 2);
+    h.pending[1].job.resolve({ data: [thread('fresh')], nextCursor: 'page2' }); await tick();
+    assert.equal(h.store.state.entities.fresh?.name, 'fresh');
+    assert.equal(h.store.state.listLoading, false);
+  } finally { h.store.dispose(); }
+});
+
+test('a queued page continues after a failed refresh and clears that completed read error', async () => {
+  const h = setup('page2');
+  try {
+    await tick(); h.held.add('/threads');
+    const refresh = h.store.loadThreads(), more = h.store.loadThreads(true);
+    h.pending[0].job.reject(new Error('head refresh unavailable')); await refresh; await tick();
+    assert.equal(h.pending[1].path, '/threads?cursor=page2');
+    h.pending[1].job.resolve({ data: [thread('c')], nextCursor: null }); await more;
+    assert.equal(h.store.state.listError, ''); assert.equal(h.store.state.cursor, null);
+    assert.ok(h.store.state.ids.includes('c'));
   } finally { h.store.dispose(); }
 });
 
@@ -548,6 +586,49 @@ test('approval is sent once and late completion cannot remove a different reques
   } finally { h.store.dispose(); }
 });
 
+test('gateway lost acknowledgements retain the draft and gate sends and interrupts until an authoritative read', async () => {
+  const h = setup();
+  const unknown = () => Object.assign(new Error('远端连接中断，提交结果未知，请核对；旧消息未重发'), { status: 502 });
+  try {
+    const selected = h.store.selectThread('a'); h.pending[0].job.resolve(snapshot('a')); await selected; await tick();
+    h.store.setText('keep the exact remote draft');
+    const send = h.store.send(); h.pending[1].job.reject(unknown()); await send;
+    assert.equal(h.store.draft.value?.text, 'keep the exact remote draft');
+    assert.equal(h.store.draft.value?.uncertain, true); assert.equal(h.store.canSend.value, false);
+    await h.store.send(); await tick();
+    assert.equal(h.pending.filter(p => p.path.endsWith('/turns')).length, 1, 'lost write is never replayed');
+    const read = h.store.reloadSession(); h.pending[2].job.resolve(snapshot('a')); await read;
+    assert.equal(h.store.canSend.value, true);
+    const stop = h.store.interrupt(); h.pending[3].job.reject(unknown()); await stop;
+    assert.equal(h.store.draft.value?.uncertain, true); assert.equal(h.store.canSend.value, false);
+    assert.equal(h.store.draft.value?.text, 'keep the exact remote draft');
+    await h.store.interrupt();
+    assert.equal(h.pending.filter(p => p.path.endsWith('/interrupt')).length, 1);
+  } finally { h.store.dispose(); }
+});
+
+for (const outcome of ['consumed', 'pending', 'read-failed'] as const) test('unknown remote approval acknowledgement requires a fresh read: ' + outcome, async () => {
+  const h = setup();
+  try {
+    const selected = h.store.selectThread('a'); h.pending[0].job.resolve(snapshot('a')); await selected; await tick();
+    const request = { id: 'r', method: 'approve', params: { threadId: 'a' }, windows: false };
+    h.emit({ method: 'viewer/request', params: request, seq: 1 });
+    const reply = h.store.reply('r', 'accept', {});
+    h.pending[1].job.reject(Object.assign(new Error('提交结果未知，请核对；旧消息未重发'), { status: 502 })); await tick();
+    assert.equal(h.store.state.requests.r, undefined); assert.equal(h.store.canSend.value, false);
+    await h.store.reply('r', 'accept', {});
+    assert.equal(h.pending.filter(p => p.path === '/requests/r').length, 1);
+    assert.equal(h.pending[2].path, '/threads/a/open');
+    if (outcome === 'read-failed') h.pending[2].job.reject(new Error('remote still offline'));
+    else h.pending[2].job.resolve({ ...snapshot('a', 1), requests: outcome === 'pending' ? [request] : [] });
+    await reply;
+    assert.equal(h.pending.filter(p => p.path === '/requests/r').length, 1, 'reconciliation performs no approval write');
+    assert.equal(!!h.store.state.requests.r, outcome === 'pending');
+    assert.equal(h.store.canSend.value, outcome !== 'read-failed');
+    if (outcome === 'read-failed') { await h.store.reply('r', 'accept', {}); assert.equal(h.pending.filter(p => p.path === '/requests/r').length, 1); }
+  } finally { h.store.dispose(); }
+});
+
 test('async question answers require explicit completion, preserve drafts, and distinguish queued from received', async () => {
   const h = setup();
   const question: Item = { id: 'question', type: 'agentMessage', delivery: 'async', questions: [{title:'比较范围？',options:['DeepSeek','全部模型']},{title:'图的用途？'}] };
@@ -650,6 +731,24 @@ test('flush captures all queued inputs, preserves new typing and reconciles a lo
     h.pending[retryIndex].job.reject(new Error('Codex request timed out')); await retry;
     assert.equal(h.store.draft.value!.text, 'typed during retry'); assert.equal(h.store.canSend.value, false);
   } finally { h.store.dispose(); }
+});
+
+test('malformed background Goal updates stay scoped and recover without clearing unrelated errors', async () => {
+  const h=setup(),goal={threadId:'b',objective:'background task',status:'active' as const,tokenBudget:null,tokensUsed:100,timeUsedSeconds:10,createdAt:1,updatedAt:2};
+  try {
+    const opening=h.store.selectThread('a');h.pending[0].job.resolve(snapshot('a'));await opening;
+    h.emit({method:'thread/goal/updated',params:{threadId:'b',goal},seq:1});
+    const previous=h.store.state.entities.b.goal;
+    assert.doesNotThrow(()=>h.emit({method:'thread/goal/updated',params:{threadId:'b',goal:{...goal,threadId:'native-b'}},seq:2}));
+    assert.equal(h.store.state.entities.b.goal,previous);assert.match(h.store.state.entities.b.goalError!,/无效 Goal 数据/);
+    assert.equal(h.store.state.entities.a.goalError,undefined);assert.equal(h.store.state.error,'');assert.equal(h.store.draft.value?.error,'');
+    h.store.report(new Error('unrelated action failed'));
+    h.emit({method:'thread/goal/updated',params:{threadId:'b',goal:{...goal,tokensUsed:200,updatedAt:3}},seq:3});
+    assert.equal(h.store.state.entities.b.goalError,undefined);assert.equal(h.store.state.entities.b.goal?.tokensUsed,200);
+    assert.equal(h.store.state.error,'unrelated action failed','Goal recovery cannot dismiss another operation error');
+    const switchToB=h.store.selectThread('b');h.pending.findLast(p=>p.path==='/threads/b/open')!.job.resolve({...snapshot('b',3),thread:{...thread('b'),goal}});await switchToB;
+    assert.equal(h.store.state.error,'');assert.equal(h.store.draft.value?.error,'');
+  } finally {h.store.dispose();}
 });
 
 test('goal notifications distinguish continuation from completion and replay clear after a stale snapshot', async () => {

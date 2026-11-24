@@ -52,6 +52,7 @@ test('HTTP grants only server-proposed rules and preserves the configured approv
     assert.equal(thread.approvalsReviewer,'auto_review');
     const external = await call('thread/start', { cwd: dir });
     assert.equal((external.thread as Obj).approvalsReviewer,'user');
+    await call('mock/turn',{threadId:(external.thread as Obj).id,status:'completed'});
     const restored=await(await http(`/threads/${(external.thread as Obj).id}/open`, {})).json();assert.equal(restored.thread.approvalsReviewer,'auto_review');
     await http(`/threads/${thread.id}/turns`, { text: 'approve', attachments: [] });
     for (const method of ['thread/start', 'thread/resume', 'turn/start']) {

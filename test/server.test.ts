@@ -27,7 +27,7 @@ test('authentication renews both deadlines on access, but never revives an expir
     assert.equal(renewed.headers.get('set-cookie'), `${cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`);
     now += 2 * 3600_000;
     assert.equal((await read()).status, 200, 'still valid beyond the original 24 hours');
-    const invalid = await fetch(app.origin + '/api/watchdogs', { headers: { cookie: 'viewer=invalid' } });
+    const invalid = await fetch(app.origin + '/api/watchdogs', { headers: { cookie: `${cookie.split('=')[0]}=invalid` } });
     assert.equal(invalid.status, 401); assert.equal(invalid.headers.get('set-cookie'), null);
     now += 86400_000;
     const expired = await read(); assert.equal(expired.status, 401);
@@ -127,10 +127,19 @@ test('large SSE frames reach consuming clients, slow clients stay bounded, and o
     emit();
     for (let i = 0; i < 100 && !text.includes(delta); i++) await delay(5);
     assert.ok(text.includes(delta)); assert.equal(fast.destroyed, false);
+    const huge='x'.repeat(8_100_000)+'end-of-large-frame';text='';
+    adapter.emit('notice',{method:'thread/name/updated',params:{threadId:thread.id,threadName:huge}});
+    adapter.emit('notice',{method:'thread/name/updated',params:{threadId:thread.id,threadName:'next-after-large-frame'}});
+    for(let i=0;i<200&&!text.includes('next-after-large-frame');i++)await delay(5);
+    assert.ok(text.includes('end-of-large-frame'));assert.ok(text.includes('next-after-large-frame'));
     const slow = await connect(); slow.pause();
     // Yield between writes so the consuming connection can drain; the paused peer cannot.
     for (let i = 0; i < 200 && !streams[1].destroyed; i++) { text = ''; emit(); await delay(2); }
-    assert.equal(streams[1].destroyed, true);
+    assert.equal(streams[1].destroyed,false);
+    assert.ok(streams[1].writableLength<2*delta.length);
+    let slowText='';slow.setEncoding('utf8');slow.on('data',chunk=>{slowText+=chunk;});slow.resume();
+    for(let i=0;i<200&&(slowText.match(/viewer\/resync/g)||[]).length<2;i++)await delay(5);
+    assert.ok((slowText.match(/viewer\/resync/g)||[]).length>=2);
     assert.equal(fast.destroyed, false);
     text = ''; emit();
     for (let i = 0; i < 100 && !text.includes(delta); i++) await delay(5);
@@ -241,4 +250,36 @@ test('native folder selection grants only the selected directory and survives re
       assert.equal(await directoryPath('C:\\Users'), '/mnt/c/Users');
     }
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('Viewer sessions on different ports keep separate cookies on the same host',async()=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'viewer-port-cookies-'));
+ const apps:Awaited<ReturnType<typeof serve>>[]=[];
+ try{
+  for(const name of ['first','second']){
+   const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+   apps.push(await serve({roots:[dir],dataDir:dir+'/'+name+'-data',runtimeDir:dir+'/'+name+'-run',port:0,adapter}));
+  }
+  const cookies=await Promise.all(apps.map(async app=>{
+   const login=await fetch(app.launchUrl,{redirect:'manual'});
+   assert.equal(login.status,303);
+   return login.headers.get('set-cookie')!.split(';')[0];
+  }));
+  assert.notEqual(cookies[0].split('=')[0],cookies[1].split('=')[0]);
+  for(let index=0;index<apps.length;index++){
+   const app=apps[index],own=cookies[index],other=cookies[1-index];
+   assert.equal(own.split('=')[0],'viewer_'+new URL(app.origin).port);
+   for(const ordered of [cookies,[...cookies].reverse()]){
+    const cookie=['viewer=stale-legacy-session',...ordered].join('; ');
+    const result=await fetch(app.origin+'/api/watchdogs',{headers:{cookie}});
+    assert.equal(result.status,200);
+    assert.equal(result.headers.get('set-cookie'),own+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400');
+   }
+   const wrong=await fetch(app.origin+'/api/watchdogs',{headers:{cookie:other}});
+   assert.equal(wrong.status,401);
+  }
+ }finally{
+  await Promise.all(apps.map(app=>app.stop()));
+  await rm(dir,{recursive:true,force:true});
+ }
 });

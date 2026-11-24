@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { threadTitle, useViewer } from '../store.ts';
-const store=useViewer(),dialog=ref<HTMLDialogElement>(),id=ref(''),title=ref(''),busy=ref(false),error=ref('');
-function show(threadId:string){id.value=threadId;const t=store.threads.value.find(t=>t.id===threadId);title.value=t?threadTitle(t):threadId;error.value='';dialog.value?.showModal();}
+import type { ViewerStore } from '../store.ts';
+const defaultStore=useViewer(),dialog=ref<HTMLDialogElement>(),id=ref(''),title=ref(''),busy=ref(false),error=ref('');
+let store=defaultStore;
+function show(threadId:string,owner:ViewerStore=defaultStore){store=owner;id.value=threadId;const t=store.threads.value.find(t=>t.id===threadId);title.value=t?threadTitle(t):threadId;error.value='';dialog.value?.showModal();}
 async function submit(){if(busy.value)return;busy.value=true;error.value='';try{await store.archiveThread(id.value);dialog.value?.close();}catch(e){error.value=e instanceof Error?e.message:String(e);}finally{busy.value=false;}}
 defineExpose({show});
 </script>

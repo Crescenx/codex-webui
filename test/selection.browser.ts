@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { AppServer } from '../server/adapter.ts';
 import { serve } from '../server/main.ts';
+const staticDir = process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined;
 
 async function copyRange(code: Locator, begin: number, end: number) {
   return code.evaluate((el, { begin, end }) => {
@@ -23,7 +24,7 @@ async function copyRange(code: Locator, begin: number, end: number) {
 test('code selection copies exact text while message, mixed, math and Mermaid copies retain their semantics', async ({ page, context }) => {
   const dir = await mkdtemp('/tmp/viewer-copy-');
   const adapter = new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
-  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
+  const app = await serve({ staticDir, roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
   const code = 'const value = "<tag>";\n\n\tconsole.log(value);  \nreturn value;\n';
   const fence = String.fromCharCode(96).repeat(3), diagram = 'flowchart LR\n  A-->B';
   const source = 'before selection\n\n' + fence + 'js\n' + code + fence + '\n\nafter selection\n\n$\\frac{1}{2}$\n\n' + fence + 'mermaid\n' + diagram + '\n' + fence;

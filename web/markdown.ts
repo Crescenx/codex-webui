@@ -42,7 +42,7 @@ const sanitizer = unified().use(rehypeSanitize, {
       code: [...(defaultSchema.attributes?.code || []).filter(a=>(Array.isArray(a)?a[0]:a)!=='className'), ['className', /^language-./, 'math-inline', 'math-display']],
     },
   });
-export type MarkdownContext = { vault?: string; vaultRoot?: string; mathDefinitions?: MathDefinitions };
+export type MarkdownContext = { vault?: string; vaultRoot?: string; mathDefinitions?: MathDefinitions; apiBase?: string };
 export function renderMarkdown(source: string, threadId?: string, cache = new Map<string, string>(), context: MarkdownContext = {vault:materialVault(),vaultRoot:materialVaultRoot()}): Rendered {
   const formatter = unified().use(highlightBlocks).use(renderMath, context.mathDefinitions).use(rehypeStringify);
   const mathContext = JSON.stringify(context.mathDefinitions || {});
@@ -80,7 +80,7 @@ export function renderMarkdown(source: string, threadId?: string, cache = new Ma
           let target = '';
           try { target = decodeURIComponent(String(node.properties.src || '')); } catch { /* incomplete URL */ }
           if (threadId && target && !/^[a-z][a-z\d+.-]*:/i.test(target) && !target.startsWith('//')) {
-            node.properties.src = '/api/files/image?' + new URLSearchParams({ threadId, target });
+            node.properties.src = (context.apiBase || '/api') + '/files/image?' + new URLSearchParams({ threadId, target });
             node.properties.title = target;
           } else {
             node.tagName = 'span'; node.children = [{ type:'text', value: `[图片：${node.properties.alt || 'image'}]` }];

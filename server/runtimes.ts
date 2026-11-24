@@ -1,5 +1,9 @@
 import {AppServer} from './adapter.ts';
-import {object} from '../shared/protocol.ts';
+import {imageMime} from './security.ts';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {object,string} from '../shared/protocol.ts';
 import type {Obj} from '../shared/protocol.ts';
 import {runtimeCapabilities, runtimeForModel, runtimeForThread} from '../shared/runtime.ts';
 import type {RuntimeId, RuntimeState} from '../shared/runtime.ts';
@@ -10,6 +14,20 @@ const bareModel=(model:unknown)=>typeof model==='string'&&model.startsWith(model
 
 /** Both providers speak app-server. Only identifiers and transport ownership differ here. */
 export class RuntimeServers extends AppServer {
+  private peers?: {
+    attach(side:RuntimeId, method:string, params:Obj):Promise<Obj>;
+    descendants(side:RuntimeId,id:string):{side:RuntimeId;parentSide:RuntimeId;parentId:string;thread:Obj}[];
+    settings(side:RuntimeId, params:Obj):void;
+    offline(side:RuntimeId):void;
+    event(side:RuntimeId, message:Obj):boolean;
+    close():Promise<void>;
+  };
+  async enablePeers(file:string, dataDir:string) {
+    if (!this.google) return;
+    const {ViewerPeers}=await import(file);
+    this.peers=new ViewerPeers({codex:this.codex,antigravity:this.google},dataDir);
+  }
+  get peerCollaboration(){return !!this.peers;}
   private codex:AppServer;
   private google?:AppServer;
   private live=new Set<RuntimeId>();
@@ -24,9 +42,10 @@ export class RuntimeServers extends AppServer {
     for(const [runtime,client] of [['codex',codex],['antigravity',google]] as const){
       if(!client)continue;
       client.on('online',()=>{this.live.add(runtime);this.errors.delete(runtime);if(runtime==='codex'){this.child=codex.child;this.emit('online');}else this.emit('runtimeOnline',runtime);});
-      client.on('offline',()=>{this.live.delete(runtime);for(const map of [this.catalogReads,this.lateCatalogResults])for(const key of map.keys())if(key.startsWith(`["${runtime}",`))map.delete(key);for(const [key,r] of this.requests)if(r.runtime===runtime)this.requests.delete(key);if(runtime==='codex'){this.child=undefined;this.emit('offline');}else this.emit('runtimeOffline',runtime);});
+      client.on('offline',()=>{this.peers?.offline(runtime);this.live.delete(runtime);for(const map of [this.catalogReads,this.lateCatalogResults])for(const key of map.keys())if(key.startsWith(`["${runtime}",`))map.delete(key);for(const [key,r] of this.requests)if(r.runtime===runtime)this.requests.delete(key);if(runtime==='codex'){this.child=undefined;this.emit('offline');}else this.emit('runtimeOffline',runtime);});
       client.on('protocolError',()=>this.emit('protocolError',runtime));
       client.on('notice',n=>{
+        if(this.peers?.event(runtime,n))return;
         if(n.method==='native/event')return; // Raw diagnostics stay in the provider journal.
         const params=this.output(n.params,runtime);
         if(runtime==='antigravity'&&n.method==='account/rateLimits/updated'){
@@ -38,8 +57,16 @@ export class RuntimeServers extends AppServer {
         if(n.method==='serverRequest/resolved')for(const [key,r] of this.requests)if(r.runtime===runtime&&r.id===params.requestId){params.requestId=key;this.requests.delete(key);break;}
         this.emit('notice',{...n,params});
       });
-      client.on('request',r=>{const id='runtime-request-'+(++this.requestSequence);this.requests.set(id,{runtime,id:r.id});this.emit('request',{...r,id,params:this.output(r.params,runtime)});});
+      client.on('request',r=>{if(this.peers?.event(runtime,r))return;const id='runtime-request-'+(++this.requestSequence);this.requests.set(id,{runtime,id:r.id});this.emit('request',{...r,id,params:this.output(r.params,runtime)});});
     }
+  }
+  async imageInput(runtime:RuntimeId,file:{path:string;digest?:string;mime?:string}):Promise<Obj>{
+    if(runtime==='codex')return {type:'localImage',path:file.path};
+    if(this.google?.viewerImageRefs&&file.digest)return {type:'image',fileId:'viewer:'+file.digest};
+    const bytes=await readFile(file.path);
+    const mime=file.mime??imageMime(bytes);
+    if(!mime)throw Error('无法识别附件图片格式');
+    return {type:'image',url:'data:'+mime+';base64,'+bytes.toString('base64')};
   }
   states():RuntimeState[]{return [{id:'codex',name:'Codex',available:true,online:this.live.has('codex'),error:this.errors.get('codex')},...(this.google?[{id:'antigravity' as const,name:'Antigravity',available:true,online:this.live.has('antigravity'),error:this.errors.get('antigravity')}]:[])];}
   available(runtime:RuntimeId){return runtime==='codex'||!!this.google;}
@@ -93,10 +120,24 @@ export class RuntimeServers extends AppServer {
       if(p.collaborationMode){const mode=object(p.collaborationMode),settings=object(mode.settings);p.collaborationMode={...mode,settings:{...settings,model:bareModel(settings.model)}};}
     }
     try {
-      const result=await client.call(method,p);this.errors.delete(runtime);
+      let result:Obj;
+      if(this.peers && (method==='thread/start'||method==='thread/resume')) result=await this.peers.attach(runtime,method,p);
+      else {
+        if(method==='turn/start')this.peers?.settings(runtime,p);
+        result=await client.call(method,p);
+        if(method==='thread/settings/update')this.peers?.settings(runtime,p);
+      }
+      this.errors.delete(runtime);
       const out=this.output(result,runtime);
       if(runtime==='antigravity'&&method==='thread/list')out.data=(result.data as unknown[]||[]).map(t=>this.thread(t));
       if(runtime==='antigravity'&&method==='thread/loaded/list')out.data=(result.data as string[]||[]).map(id=>threadPrefix+id);
+      if(method==='thread/list' && typeof p.ancestorThreadId==='string' && !p.cursor && this.peers) {
+        const native=out.data as Obj[];
+        for(const member of this.peers.descendants(runtime,p.ancestorThreadId)){
+          const row=this.output({thread:member.thread},member.side).thread as Obj;
+          if(!native.some(t=>t.id===row.id))native.push({...row,parentThreadId:member.parentSide==='antigravity'?threadPrefix+member.parentId:member.parentId});
+        }
+      }
       return out;
     }catch(error){this.errors.set(runtime,error instanceof Error?error.message:String(error));throw error;}
   }
@@ -121,6 +162,8 @@ export class RuntimeServers extends AppServer {
       },()=>{if(this.catalogReads.get(key)===read)this.catalogReads.delete(key);});
     }
     const read=pending;
+    // Session pages must reach the caller; discarding slow pages makes history inaccessible.
+    if(method==='thread/list'||method==='thread/loaded/list')return read.promise;
     let timer:NodeJS.Timeout|undefined;
     try{
       return await Promise.race([read.promise,new Promise<Obj>((_,reject)=>{
@@ -145,7 +188,7 @@ export class RuntimeServers extends AppServer {
     }
     if(method==='model/list'){
       const [c,g]=await Promise.allSettled([
-        this.catalogRead(method,params,'codex'),
+        this.google?this.catalogRead(method,params,'codex'):this.routed(method,params,'codex'),
         this.google&&!params.cursor?this.catalogRead(method,{...params,cursor:null},'antigravity'):Promise.resolve({data:[]} as Obj),
       ]);
       if(c.status==='rejected'&&(!this.google||params.cursor||g.status==='rejected'))throw c.reason;
@@ -155,7 +198,7 @@ export class RuntimeServers extends AppServer {
       if(g.status==='fulfilled'){
         let page=g.value;
         do{
-          data.push(...(page.data as Obj[]||[]).map(m=>({...m,id:modelPrefix+String(m.id||m.model),model:modelPrefix+String(m.model),displayName:'Antigravity · '+String(m.displayName||m.model),runtimeId:'antigravity',isDefault:false,supportedModes:['default','plan']})));
+          data.push(...(page.data as Obj[]||[]).map(m=>({...m,id:modelPrefix+String(m.id||m.model),model:modelPrefix+String(m.model),displayName:'Antigravity · '+String(m.displayName||m.model),runtimeId:'antigravity',goalsInPlan:runtimeCapabilities('antigravity').goalsInPlan,isDefault:false,supportedModes:['default','plan','commander']})));
           if(!page.nextCursor||data.length>=1000)break;
           try{page=await this.catalogRead(method,{...params,cursor:page.nextCursor},'antigravity');}
           catch(error){runtimeErrors.antigravity=error instanceof Error?error.message:String(error);break;}
@@ -187,5 +230,55 @@ export class RuntimeServers extends AppServer {
   override unsupported(id:unknown){const request=this.requests.get(String(id));if(!request)return;this.requests.delete(String(id));this.client(request.runtime).unsupported(request.id);}
   override fork(runtime:RuntimeId='codex'){return this.client(runtime).fork();}
   override async restart(){await Promise.all([this.codex.restart(),...(this.usedGoogle&&this.google?[this.google.restart()]:[])]);this.child=this.codex.child;}
-  override stop(){this.codex.stop();this.google?.stop();this.requests.clear();}
+  override stop(){void this.peers?.close();this.codex.stop();this.google?.stop();this.requests.clear();}
+}
+
+// Short read-only tasks own their worker, tool policy and native cleanup.
+export async function withToolFreeThread<T>(parent:AppServer,target:{model?:string;runtime?:RuntimeId},instructions:{baseInstructions:string;developerInstructions:string},timeoutMs:number,
+  run:(worker:AppServer,threadId:string,turnOptions:Obj)=>Promise<T>):Promise<T>{
+  const {model}=target;
+  const runtime=target.runtime??runtimeForModel(model);
+  const google=runtime==='antigravity';
+  const worker=parent.fork(runtime);
+  const stop = () => worker.stop();
+  parent.on('offline', stop);
+  const timer = setTimeout(stop, timeoutMs);
+  let cwd: string | undefined;
+  try {
+    cwd = await mkdtemp(path.join(os.tmpdir(), 'codex-viewer-title-'));
+    if (google) worker.configureLaunch({env:{AGY_APP_SERVER_HOME:path.join(cwd,'state')}});
+    // A fresh worker needs the catalog to resolve UI model groups to native variants.
+    if (google) await worker.call('model/list', {});
+    const config = google ? {} : object((await worker.call('config/read', { cwd })).config);
+    const overrides: Obj = {
+      'features.shell_tool': false, 'features.unified_exec': false, 'features.apps': false,
+      'features.multi_agent': false, 'features.memories': false, 'web_search': 'disabled',
+      'project_doc_max_bytes': 0,
+    };
+    for (const group of ['mcp_servers', 'plugins']) {
+      for (const key of Object.keys(object(config[group] || {}))) overrides[`${group}.${key}.enabled`] = false;
+    }
+    worker.on('request', m => worker.unsupported(m.id));
+    const started = await worker.call('thread/start', {
+      cwd, model: google ? bareModel(model) : model, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
+      config: google ? {tools_disabled:true,mcp_servers:{}} : overrides, selectedCapabilityRoots: [],
+      ...(google ? {budget:{maxModelCalls:2,maxTotalTokens:8000,scope:"BUDGET_SCOPE_LIFETIME"}} : {}),
+      ...instructions,
+    });
+    const threadId=string(object(started.thread).id);
+    const result=await run(worker,threadId,google?{}:{effort:'low'});
+    if(google)await worker.call('thread/unload',{threadId});
+    return result;
+  } finally {
+    clearTimeout(timer); parent.off('offline', stop);
+    const child = worker.child;
+    worker.stop();
+    if (google && child && child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>(resolve => {
+        const kill = setTimeout(() => child.kill('SIGKILL'), 8000);
+        child.once('close', () => {clearTimeout(kill);resolve();});
+      });
+    }
+    if (cwd) await rm(cwd, { recursive: true, force: true });
+  }
 }

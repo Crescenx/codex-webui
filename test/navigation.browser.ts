@@ -4,13 +4,14 @@ import path from 'node:path';
 import os from 'node:os';
 import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
+const staticDir = process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined;
 
 test('local folder picking, WSL paths, project hierarchy and persistent sidebar controls', async ({ page }) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'viewer-navigation-'));
   const root = path.join(dir, 'projects'), selected = path.join(dir, '研究项目');
   await Promise.all([mkdir(root), mkdir(selected)]);
   let choice: string | null = null, picks = 0, waitForCancel = false, cancelled = 0;
-  const app = await serve({ roots: [root], dataDir: path.join(dir, 'data'), runtimeDir: path.join(dir, 'run'), port: 0,
+  const app = await serve({ staticDir, roots: [root], dataDir: path.join(dir, 'data'), runtimeDir: path.join(dir, 'run'), port: 0,
     adapter: new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] }),
     picker: async (_, signal) => {
       picks++;

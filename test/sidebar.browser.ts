@@ -33,7 +33,8 @@ async function fixture(page: Page, projectFor: (i: number) => number, count: num
     if (thread && ['thread/read', 'thread/resume'].includes(method)) return { thread, model: 'mock', reasoningEffort: 'medium', approvalsReviewer: 'auto_review' };
     return original(method, params);
   };
-  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
+  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter,
+    staticDir: process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined });
   await page.setViewportSize({ width: 1920, height: 1080 }); await page.goto(app.launchUrl);
   return {
     app, records, requests, durations, peak: () => peak,
@@ -65,7 +66,7 @@ test('Windows directory casing shares one project group while Linux casing remai
     await vault.locator('.thread').first().click();await expect(page.locator('#send')).toBeEnabled();
     await expect(vault.locator('.thread')).toHaveCount(2);
     await expect(page.locator('.project')).toHaveCount(3);
-  } finally {await h.stop();}
+  } finally {await page.unrouteAll({behavior:'wait'});await h.stop();}
 });
 
 test('single project history is incremental, preserves navigation and retries failures', async ({ page, context }, info) => {
@@ -96,16 +97,50 @@ test('single project history is incremental, preserves navigation and retries fa
   } finally { await h.stop(); }
 });
 
-test('project scans stop after five pages and stop when navigation changes', async ({ page }) => {
+test('project scans follow every cursor through unrelated and empty pages until history is exhausted', async ({ page }) => {
   const h = await fixture(page, i => i < 50 ? 0 : 1, 500);
   try {
     await expect(page.locator('.thread')).toHaveCount(6); h.empty(true);
     await page.locator('.project-more').first().click(); await page.locator('#more').click();
-    await expect(page.locator('#more')).toBeEnabled(); expect(h.requests).toEqual([0, 50, 100, 150, 200, 250]);
+    await expect(page.locator('#more')).toBeHidden(); expect(h.requests[0]).toBe(0);
+    expect(h.requests.filter(cursor => cursor > 0)).toEqual([50, 100, 150, 200, 250, 300, 350, 400, 450]);
     await expect(page.locator('.thread')).toHaveCount(50);
-    h.hold(); await page.locator('#more').click(); await expect.poll(() => h.requests.at(-1)).toBe(300);
+    expect(h.peak()).toBe(1);
+  } finally { await h.stop(); }
+});
+
+test('HTTP pagination queues behind refresh while the event stream reconnects', async ({ page }) => {
+  await page.route('**/api/events', route => route.fulfill({ status: 503, body: 'event stream unavailable' }));
+  const h = await fixture(page, i => i < 50 ? 0 : 1, 500);
+  let release = () => {};
+  try {
+    await expect(page.locator('#connection')).toContainText('重连');
+    await page.locator('.sidebar-more summary').click(); await page.locator('#refresh').click();
+    await expect(page.locator('.thread')).toHaveCount(6); h.empty(true);
+    await page.locator('.project-more').first().click(); await expect(page.locator('.thread')).toHaveCount(50);
+    let started!: () => void;
+    const pending = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/api/threads', async route => { started(); await gate; await route.continue(); });
+    await page.locator('#refresh').click(); await pending;
+    await page.locator('.sidebar-more summary').click();
+    await expect(page.locator('#more')).toBeEnabled(); await page.locator('#more').click();
+    await expect(page.locator('#more')).toBeDisabled();
+    expect(h.requests.filter(cursor => cursor > 0)).toEqual([]);
+    release(); await expect(page.locator('#more')).toBeHidden();
+    expect(h.requests.filter(cursor => cursor > 0)).toEqual([50, 100, 150, 200, 250, 300, 350, 400, 450]);
+    expect(h.peak()).toBe(1); await expect(page.locator('.thread')).toHaveCount(50);
+  } finally { release(); await h.stop(); }
+});
+
+test('project scans stop requesting further pages when navigation changes', async ({ page }) => {
+  const h = await fixture(page, i => i < 50 ? 0 : 1, 500);
+  try {
+    await expect(page.locator('.thread')).toHaveCount(6);
+    await page.locator('.project-more').first().click(); await expect(page.locator('.thread')).toHaveCount(50);
+    h.hold(); await page.locator('#more').click(); await expect.poll(() => h.requests.at(-1)).toBe(50);
     await page.locator('#all-projects').click(); h.release(); await expect(page.locator('#more')).toBeEnabled();
-    expect(h.requests).toEqual([0, 50, 100, 150, 200, 250, 300]);
+    expect(h.requests[0]).toBe(0); expect(h.requests.filter(cursor => cursor > 0)).toEqual([50]);
     await expect(page.locator('.project')).toHaveCount(2);
   } finally { await h.stop(); }
 });

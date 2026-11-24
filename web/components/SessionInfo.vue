@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { modeLabel } from "../../shared/protocol.ts";
 import type { Settings } from "../../shared/protocol.ts";
-import { runtimeName } from "../../shared/runtime.ts";
+import { runtimeName, runtimeForModel } from "../../shared/runtime.ts";
 import { useViewer } from "../store.ts";
 const store=useViewer(), {current,draft}=store;
 const details=ref<HTMLDetailsElement>();
@@ -10,7 +11,11 @@ const catalog=computed(()=>draft.value?.catalog);
 const desired=computed(()=>draft.value?.desired || current.value?.settings);
 const runtime=computed(()=>store.state.runtimes.find(r=>r.id===(current.value?.runtimeId || "codex")));
 const attention=computed(()=>runtime.value?.online===false || !!Object.keys(catalog.value?.errors || {}).length || store.contextBlocked.value);
-const description = (s: Settings) => `${s.model} · ${s.effort || '默认强度'} · ${s.mode === 'plan' ? 'Plan' : '普通'}`;
+function description(s: Settings) {
+  const tier = catalog.value?.models.find(m => m.model === s.model)?.serviceTiers?.find(tier => tier.id === s.serviceTier);
+  const speed = tier?.name || (['priority', 'fast'].includes(s.serviceTier || '') ? 'Fast' : s.serviceTier && s.serviceTier !== 'default' ? s.serviceTier : '标准');
+  return `${s.model} · ${s.effort || '默认强度'} · ${modeLabel(s.mode)}` + (runtimeForModel(s.model) === 'codex' ? ' · ' + speed : '');
+}
 const settingsState = computed(() => {
   if (!current.value) return '请先选择项目';
   if (loading.value) return '正在加载此项目的模型、模式和 Skills…';

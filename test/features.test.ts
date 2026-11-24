@@ -197,13 +197,20 @@ test('default application launch converts WSL paths without line suffixes or she
 
 test('controls, scoped skill writes, settings and default application endpoint',async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'viewer-controls-'));await writeFile(path.join(dir,'sample.py'),'one\ntwo');
-  const opened:string[]=[],revealed:string[]=[]; let editorError: Error | undefined;
-  const app=await serve({roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter:new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]}),opener:async (f,reveal)=>{if(editorError)throw editorError;(reveal?revealed:opened).push(`${f.path}:${f.line}`);}});
+  const opened:string[]=[],revealed:string[]=[],turnInstructions:unknown[]=[]; let editorError: Error | undefined;
+  const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+  const rawCall=adapter.call.bind(adapter);
+  adapter.call=async(method,params={})=>{
+    if(method==='turn/start')turnInstructions.push(((params.collaborationMode as {settings?:{developer_instructions?:unknown}}|undefined)?.settings)?.developer_instructions);
+    return rawCall(method,params);
+  };
+  const app=await serve({roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter,opener:async (f,reveal)=>{if(editorError)throw editorError;(reveal?revealed:opened).push(`${f.path}:${f.line}`);}});
   try{
     const login=await fetch(app.launchUrl,{redirect:'manual'});const cookie=login.headers.get('set-cookie')!.split(';')[0];
     const request=(url:string,data?:unknown)=>fetch(app.origin+'/api'+url,{method:data===undefined?'GET':'POST',headers:{cookie,origin:app.origin,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data)});
     const {thread}=await (await request('/threads',{cwd:dir})).json();const threadId=thread.id;
-    const catalog=await (await request('/controls?threadId='+threadId)).json();assert.equal(catalog.models.length,2);assert.equal(catalog.modes.length,2);
+    const catalog=await (await request('/controls?threadId='+threadId)).json();assert.equal(catalog.models.length,2);assert.equal(catalog.modes.length,3);
+    assert.deepEqual(catalog.modes.map((m:{mode:string})=>m.mode),['default','plan','commander']);
     const skill=catalog.skills[0];assert.equal((await request('/skills/config',{threadId,path:'/unknown',enabled:false})).status,403);
     assert.equal((await (await request('/skills/config',{threadId,path:skill.path,enabled:false})).json()).effectiveEnabled,false);
     assert.equal((await request(`/threads/${threadId}/turns`,{text:'x',attachments:[],skills:[skill.path]})).status,400);
@@ -212,6 +219,21 @@ test('controls, scoped skill writes, settings and default application endpoint',
     assert.equal((await request(`/threads/${threadId}/turns`,{text:'x',attachments:[],skills:[skill.path],settings})).status,200);
     const snap=await (await request(`/threads/${threadId}`)).json();assert.deepEqual(snap.thread.settings,settings);
     assert.equal(snap.thread.turns[0].items[0].content[1].type,'skill');
+    for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
+    const commander={model:'mock-fast',effort:'high',mode:'commander'};
+    assert.equal((await request(`/threads/${threadId}/turns`,{text:'delegate',attachments:[],settings:commander})).status,200);
+    assert.match(String(turnInstructions.at(-1)),/^<!-- viewer-mode:commander -->\n[\s\S]*专注架构与方案构造/);
+    assert.deepEqual((await (await request(`/threads/${threadId}/open`,{})).json()).thread.settings,commander);
+    for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
+    await writeFile(path.join(dir,'data','commander.md'),'# Hot Reloaded Commander\n明确全面的验收标准 v2\n');
+    assert.equal((await request(`/threads/${threadId}/turns`,{text:'delegate-hot',attachments:[]})).status,200);
+    assert.equal(turnInstructions.at(-1),'<!-- viewer-mode:commander -->\n# Hot Reloaded Commander\n明确全面的验收标准 v2');
+    assert.deepEqual((await (await request(`/threads/${threadId}/open`,{})).json()).thread.settings,commander);
+    for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
+    const back={model:'mock-fast',effort:'high',mode:'default'};
+    assert.equal((await request(`/threads/${threadId}/turns`,{text:'back',attachments:[],settings:back})).status,200);
+    assert.equal(turnInstructions.at(-1),null);
+    assert.deepEqual((await (await request(`/threads/${threadId}/open`,{})).json()).thread.settings,back);
     assert.equal((await request('/files/open',{threadId,target:'sample.py:2'})).status,200);assert.deepEqual(opened,[path.join(dir,'sample.py')+':2']);
     editorError=new HttpError(504,'系统打开命令超时，窗口可能已经打开，请先检查桌面');
     const timeout=await request('/files/open',{threadId,target:'sample.py:2'});assert.equal(timeout.status,504);assert.match((await timeout.json()).error,/窗口可能已经打开/);

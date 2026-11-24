@@ -31,21 +31,22 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (!m.method) { waiting.get(String(m.id))?.(); waiting.delete(String(m.id)); return; }
   const reply = (result: unknown) => send({ id: m.id, result });
   if (m.method === 'initialize') {nativeEventsExcluded=Array.isArray(p.capabilities?.optOutNotificationMethods)&&p.capabilities.optOutNotificationMethods.includes('native/event');return reply({});}
+  if(m.method==='mock/largeFrame')return reply({text:'x'.repeat(32_000_001)});
   if(m.method==='mock/nativeSnapshot'){
     if(!nativeEventsExcluded)notice('native/event',{event:{appStateUpdate:{text:'x'.repeat(35_450_488)}}});
     return reply({ready:true});
   }
   if (m.method === 'account/read') return reply({ account: { type:'chatgpt', planType:'pro' } });
-  if (m.method === 'config/read') return reply({ config: { model:'mock', model_provider:'openai', approvals_reviewer:'auto_review' } });
-  if(m.method==='mock/agents'){
-    void fetch(process.env.VIEWER_AGENTS_URL!,{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+process.env.VIEWER_AGENTS_TOKEN},body:JSON.stringify({name:p.name,arguments:p.arguments,_meta:p.noIdentity?{}:{threadId:p.threadId}})}).then(async r=>{const data=await r.json();if(r.ok)reply(data);else send({id:m.id,error:{message:data.error}});});return;
+  if (m.method === 'config/read') return reply({ config: { model:'mock', model_provider:'openai', approvals_reviewer:'auto_review', ...(process.env.VIEWER_FAKE_SERVICE_TIER ? {service_tier:process.env.VIEWER_FAKE_SERVICE_TIER} : {}) } });
+  if(m.method==='mock/context'){
+    void fetch(process.env.VIEWER_CONTEXT_URL!,{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+process.env.VIEWER_CONTEXT_TOKEN},body:JSON.stringify({name:p.name,arguments:p.arguments,_meta:p.noIdentity?{}:{threadId:p.threadId}})}).then(async r=>{const data=await r.json();if(r.ok)reply(data);else send({id:m.id,error:{message:data.error}});});return;
   }
   if (m.method === 'mcpServerStatus/list')return reply({data:process.env.VIEWER_FAKE_NO_REFERENCES?[]:[{name:'viewer_references',tools:Object.fromEntries(referenceTools.map(t=>[t.name,t]))}],nextCursor:null});
   if ((m.method==='mcpServer/tool/call' && p.server==='viewer_references') || m.method==='mock/references') {
     void fetch(process.env.VIEWER_REFERENCES_URL!,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.VIEWER_REFERENCES_TOKEN}`},body:JSON.stringify({name:p.tool || p.name,arguments:p.arguments,_meta:p.noIdentity?{}:{threadId:p.threadId}})}).then(async r=>{const value=await r.json();if(m.method==='mock/references'){if(r.ok)reply(value);else send({id:m.id,error:{message:value.error}});}else reply({isError:!r.ok,content:[{type:'text',text:JSON.stringify(value)}]});});return;
   }
   if (m.method === 'account/rateLimits/read') return reply({ rateLimits: { limitId: 'codex', secondary: { usedPercent: 27, windowDurationMins: 10080, resetsAt: 1900000000 } }, rateLimitResetCredits: { availableCount: 2, credits: [] } });
-  if(m.method==='model/list')return reply({data:['mock','mock-fast'].map(model=>({model,displayName:model,supportsExperimentalContext:model==='mock',defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'}]})),nextCursor:null});
+  if(m.method==='model/list')return reply({data:['mock','mock-fast'].map(model=>({model,displayName:model,supportsExperimentalContext:model==='mock',defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'}],serviceTiers:model==='mock'?[{id:'priority',name:'Fast',description:'2x speed, increased usage'}]:[],defaultServiceTier:null})),nextCursor:null});
   if(m.method==='collaborationMode/list')return reply({data:[{mode:'default',name:'Default'},{mode:'plan',name:'Plan'}]});
   if(m.method==='skills/list')return reply({data:p.cwds.map((cwd:string)=>({cwd,skills:[{name:'sample-skill',path:'/mock/skills/sample/SKILL.md',description:'A test skill',enabled}],errors:[]}))});
   if(m.method==='skills/config/write'){enabled=p.enabled;return reply({effectiveEnabled:enabled});}
@@ -60,8 +61,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   if(m.method==='thread/archive'){archived.add(p.threadId);notice('thread/archived',{threadId:p.threadId});return reply({});}
   if (m.method === 'thread/loaded/list') return reply({ data: [...threads.keys()], nextCursor: null });
   if (m.method === 'thread/start') {
-    const t: Thread = { id: 'thread-' + ++next, cwd: p.cwd, name:null, preview:'', status: { type: 'idle' }, turns: [],settings:{model:p.model||'mock',effort:'medium',mode:'default'} };
-    t.approvalsReviewer=p.approvalsReviewer||'user';threads.set(t.id, t);if(p.ephemeral)ephemeral.add(t.id); return reply({ thread: t,model:t.settings!.model,reasoningEffort:'medium',approvalsReviewer:t.approvalsReviewer });
+    const serviceTier=p.serviceTier ?? process.env.VIEWER_FAKE_SERVICE_TIER;
+    const t: Thread = { id: 'thread-' + ++next, cwd: p.cwd, name:null, preview:'', status: { type: 'idle' }, turns: [],settings:{model:p.model||'mock',effort:'medium',mode:'default',...(serviceTier===undefined?{}:{serviceTier:serviceTier==='fast'?'priority':serviceTier})} };
+    t.approvalsReviewer=p.approvalsReviewer||'user';threads.set(t.id, t);if(p.ephemeral)ephemeral.add(t.id); return reply({ thread: t,model:t.settings!.model,reasoningEffort:'medium',approvalsReviewer:t.approvalsReviewer,...(t.settings?.serviceTier===undefined?{}:{serviceTier:t.settings.serviceTier}) });
   }
   const t = threads.get(p.threadId);
   if (m.method === 'thread/inject_items' && t) { (t as unknown as Obj).injectedContext=p.items;return reply({}); }
@@ -148,8 +150,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if(t && ['thread/settings/update','turn/settings/update'].includes(m.method)) {
     if(p.approvalsReviewer)t.approvalsReviewer=p.approvalsReviewer;
-    if(p.collaborationMode)t.settings={model:p.collaborationMode.settings.model,effort:p.collaborationMode.settings.reasoning_effort,mode:p.collaborationMode.mode};
-    const threadSettings={...t.settings,approvalsReviewer:t.approvalsReviewer,collaborationMode:{mode:t.settings?.mode}};
+    if(p.collaborationMode){t.settings={...t.settings,model:p.collaborationMode.settings.model,effort:p.collaborationMode.settings.reasoning_effort,mode:p.collaborationMode.mode};(t as Obj).collaborationMode=p.collaborationMode;}
+    if(p.serviceTier!==undefined)t.settings={...t.settings!,serviceTier:p.serviceTier};
+    const threadSettings={...t.settings,approvalsReviewer:t.approvalsReviewer,collaborationMode:(t as Obj).collaborationMode||{mode:t.settings?.mode}};
     if(m.method==='thread/settings/update')notice('thread/settings/updated',{threadId:t.id,threadSettings});
     return reply(m.method==='thread/settings/update'?{}:{status:'applied'});
   }
@@ -157,8 +160,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   if(m.method==='thread/name/set' && t){t.name=p.name;notice('thread/name/updated',{threadId:t.id,threadName:t.name});return reply({});}
   if (m.method === 'thread/read' || m.method === 'thread/resume') {
     // Like native loaded threads, resume returns existing settings; updates use their own RPC.
+    if(m.method==='thread/read' && process.env.VIEWER_FAKE_UNMATERIALIZED_READ==='1' && t?.turns?.length===0 && !ephemeral.has(t.id))return send({id:m.id,error:{code:-32600,message:'rollout at /mock/rollout-'+t.id+'.jsonl is empty'}});
+    if(m.method==='thread/resume' && process.env.VIEWER_FAKE_UNMATERIALIZED_RESUME==='1' && t?.turns?.length===0 && !ephemeral.has(t.id))return send({id:m.id,error:{code:-32600,message:'no rollout found for thread before first user message'}});
     if (m.method === 'thread/resume' && t?.tokenUsage) notice('thread/tokenUsage/updated', { threadId: t.id, turnId: t.turns?.at(-1)?.id, tokenUsage: t.tokenUsage });
-    return reply({ thread: t ? { ...t, tokenUsage: undefined, goal: undefined } : t,model:t?.settings?.model,reasoningEffort:t?.settings?.effort,approvalsReviewer:t?.approvalsReviewer });
+    return reply({ thread: t ? { ...t, tokenUsage: undefined, goal: undefined } : t,model:t?.settings?.model,reasoningEffort:t?.settings?.effort,approvalsReviewer:t?.approvalsReviewer,collaborationMode:(t as Obj|undefined)?.collaborationMode,...(t?.settings?.serviceTier===undefined?{}:{serviceTier:t.settings.serviceTier}) });
   }
   if (m.method === 'turn/start' && t) {
     if(ephemeral.has(t.id)) {
@@ -180,8 +185,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     if(p.approvalsReviewer)t.approvalsReviewer=p.approvalsReviewer;
     if(!t.preview)t.preview=p.input[0]?.text || '附件任务';
-    if(p.collaborationMode)t.settings={model:p.collaborationMode.settings.model,effort:p.collaborationMode.settings.reasoning_effort,mode:p.collaborationMode.mode};
-    notice('thread/settings/updated',{threadId:t.id,threadSettings:{...t.settings,approvalsReviewer:t.approvalsReviewer,collaborationMode:p.collaborationMode||{mode:t.settings?.mode}}});
+    if(p.collaborationMode){t.settings={...t.settings,model:p.collaborationMode.settings.model,effort:p.collaborationMode.settings.reasoning_effort,mode:p.collaborationMode.mode};(t as Obj).collaborationMode=p.collaborationMode;}
+    if(p.serviceTier!==undefined)t.settings={...t.settings!,serviceTier:p.serviceTier};
+    if(process.env.VIEWER_FAKE_SILENT_TURN_SETTINGS!=='1')notice('thread/settings/updated',{threadId:t.id,threadSettings:{...t.settings,approvalsReviewer:t.approvalsReviewer,collaborationMode:p.collaborationMode||{mode:t.settings?.mode}}});
     const turn: Turn = { id: 'turn-' + ++next, status: 'inProgress', items: [p.toolOutput?{id:'result-'+next,type:'functionCallOutput',...p.toolOutput}:{ id: reordered?'user':'user-' + next, clientId:p.clientUserMessageId || null, type: 'userMessage', content: p.input }] };
     t.turns!.push(turn); t.status = { type: 'active' };
     t.tokenUsage = { last: { totalTokens: 25000 }, modelContextWindow: 100000 };

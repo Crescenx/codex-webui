@@ -9,27 +9,35 @@ export type Snapshot = { thread: Thread; requests: PendingRequest[]; uncertain?:
 export type Update = Notice & { seq?: number };
 export type Directories = { roots: string[]; path: string | null; directories: string[] };
 export type Preview = { path: string; line: number; start: number; lines: string[]; kind?: 'directory' };
+export type ViewerClient = {
+  url?: (path: string) => string;
+  request<T>(path: string, data?: unknown, signal?: AbortSignal, method?: 'POST' | 'PUT'): Promise<T>;
+  upload(file: File): Promise<Attachment>;
+  subscribe(update: (notice: Update, eventId: string) => void, connection: (online: boolean) => void, error: (error: unknown) => void): void;
+  dispose(): void;
+};
 
 // Each application owns its connection and pending reads; importing this module does nothing.
-export function createClient() {
+export function createClient(base = '/api'): ViewerClient {
   const pending = new Set<AbortController>();
   let events: EventSource | undefined;
   let disposed = false;
   let unauthorized: Error | undefined;
   let report: (error: unknown) => void = () => {};
-  let checkingConnection = false;
+  let checkingConnection: Promise<void> | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
   async function request<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
     if (disposed) throw new DOMException('Client disposed', 'AbortError');
     if (unauthorized) throw unauthorized;
     const controller = new AbortController();
     pending.add(controller);
     try {
-      const response = await fetch('/api' + path, { ...init, signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal });
+      const response = await fetch(base + path, { ...init, signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal });
       const result = await response.json();
       if (!response.ok) {
         const error = Object.assign(new Error(result.error || response.statusText), { status: response.status });
         if (response.status === 401 && !unauthorized) {
-          unauthorized = error; events?.close(); report(error);
+          unauthorized = error; clearTimeout(retry); events?.close(); report(error);
         }
         throw error;
       }
@@ -37,6 +45,7 @@ export function createClient() {
     } finally { pending.delete(controller); }
   }
   return {
+    url: (path: string) => base + path,
     request<T>(path: string, data?: unknown, signal?: AbortSignal, method: 'POST' | 'PUT' = 'POST') {
       return request<T>(path, data === undefined ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }, signal);
     },
@@ -44,28 +53,33 @@ export function createClient() {
       return request<Attachment>('/attachments?name=' + encodeURIComponent(file.name), { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
     },
     subscribe(update: (notice: Update, eventId: string) => void, connection: (online: boolean) => void, error: (error: unknown) => void) {
-      events?.close();
+      clearTimeout(retry); events?.close(); events = undefined;
       report = error;
-      if (disposed || unauthorized) return;
-      events = new EventSource('/api/events');
-      events.onopen = () => { if (!disposed && !unauthorized) connection(true); };
-      events.onerror = () => {
+      function connect() {
         if (disposed || unauthorized) return;
-        connection(false);
-        // EventSource hides HTTP status. Probe an existing, cheap authenticated read.
-        if (!checkingConnection) {
-          checkingConnection = true;
-          void request('/watchdogs').catch(() => {}).finally(() => { checkingConnection = false; });
-        }
-      };
-      events.addEventListener('update', event => {
-        if (disposed || unauthorized) return;
-        try { const message = event as MessageEvent; update(JSON.parse(message.data), message.lastEventId); }
-        catch (e) { error(e); }
-      });
+        const stream = events = new EventSource(base + '/events');
+        const current = () => !disposed && !unauthorized && events === stream;
+        stream.onopen = () => { if (current()) connection(true); };
+        stream.onerror = () => {
+          if (!current()) return;
+          connection(false);
+          // HTTP 503 closes EventSource permanently; check authentication before reopening it.
+          const probe = checkingConnection ||= request<void>('/watchdogs').catch(() => {}).finally(() => { checkingConnection = undefined; });
+          void probe.then(() => {
+            if (!current() || stream.readyState !== EventSource.CLOSED) return;
+            clearTimeout(retry); retry = setTimeout(connect, 2000);
+          });
+        };
+        stream.addEventListener('update', event => {
+          if (!current()) return;
+          try { const message = event as MessageEvent; update(JSON.parse(message.data), message.lastEventId); }
+          catch (e) { error(e); }
+        });
+      }
+      connect();
     },
     dispose() {
-      disposed = true; events?.close(); events = undefined;
+      disposed = true; clearTimeout(retry); events?.close(); events = undefined;
       for (const controller of pending) controller.abort();
       pending.clear();
     },

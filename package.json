@@ -16,6 +16,8 @@
     "test:live": "node scripts/live.ts",
     "service:install": "node scripts/service.ts",
     "shortcut:install": "node scripts/shortcut.ts",
+    "workstation:install": "node scripts/workstation.ts",
+    "files:install": "node scripts/file-access.ts install",
     "open": "node scripts/open.ts",
     "build:obsidian": "vue-tsc --noEmit -p tsconfig.obsidian.json && vite build --config vite.obsidian.config.ts && node scripts/package-obsidian.ts"
   },

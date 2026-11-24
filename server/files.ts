@@ -106,16 +106,20 @@ export async function imageFile(file: { path: string }) {
     return { data, mime };
   } finally { await handle.close(); }
 }
+export async function windowsFilePath(file: string) {
+  return (await exec('wslpath', ['-w', file], { shell: false })).stdout.replace(/\r?\n$/, '');
+}
+export async function openWindowsFile(target: string, reveal = false) {
+  const script=`$ErrorActionPreference = 'Stop'\n$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(target).toString('base64')}'))\n`+
+    (reveal?`Start-Process -FilePath explorer.exe -ArgumentList ('/select,"' + $target + '"')`:'Start-Process -FilePath $target');
+  await exec(process.env.VIEWER_PWSH || 'pwsh.exe',['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{timeout:30000,maxBuffer:1024*1024,shell:false});
+}
 export async function openDefault(file:{path:string;line:number;column:number},reveal=false) {
   try {
     const options={timeout:30000,maxBuffer:1024*1024,shell:false};
     const wsl=!!process.env.WSL_DISTRO_NAME||/microsoft/i.test(os.release());
     if(wsl||process.platform==='win32') {
-      const target=wsl?(await exec('wslpath',['-w',file.path],options)).stdout.trim():file.path;
-      // Pass only encoded path data to PowerShell; line/column belong to the text preview.
-      const script=`$ErrorActionPreference = 'Stop'\n$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(target).toString('base64')}'))\n`+
-        (reveal?`Start-Process -FilePath explorer.exe -ArgumentList ('/select,"' + $target + '"')`:'Start-Process -FilePath $target');
-      await exec(process.env.VIEWER_PWSH || 'pwsh.exe',['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],options);
+      await openWindowsFile(wsl ? await windowsFilePath(file.path) : file.path, reveal);
     } else if(process.platform==='darwin')await exec('open',reveal?['-R',file.path]:[file.path],options);
     else await exec('xdg-open',[reveal?path.dirname(file.path):file.path],options);
   } catch (error) {

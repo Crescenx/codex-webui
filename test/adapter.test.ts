@@ -8,6 +8,7 @@ test('Viewer opts out of oversized raw snapshots while ordinary RPCs keep workin
   let offline=false;adapter.on('offline',()=>{offline=true;});
   try{
     assert.equal((await adapter.call('mock/nativeSnapshot')).ready,true);
+    assert.equal(String((await adapter.call('mock/largeFrame')).text).length,32_000_001);
     assert.equal(((await adapter.call('model/list')).data as unknown[]).length,2);
     assert.equal(offline,false);
   }finally{adapter.stop();}

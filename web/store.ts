@@ -11,16 +11,20 @@ import type { Obj } from '../shared/protocol.ts';
 import type { ConversationReference, ReferenceData, ReferencePosition } from '../shared/references.ts';
 import { runtimeOf, runtimeName, runtimeForModel } from '../shared/runtime.ts';
 import type { RuntimeId, RuntimeState } from '../shared/runtime.ts';
+import type { FileTransfer } from '../shared/file-transfer.ts';
 
 const emptyCatalog = (): Catalog => ({ models: [], modes: [], skills: [], errors: {}, skillErrors: [] });
 type QueuedMessage = { id: string; turnId: string; text: string; attachments: Attachment[]; skills: Skill[]; references?: ConversationReference[]; forwardedAs?: string[] };
-type Draft = { text: string; attachments: Attachment[]; skills: Skill[]; references: ConversationReference[]; referenceSubmission?: {id:string;signature:string}; queued: QueuedMessage[]; answers: Record<string, string[]>; desired?: Settings; dirty: boolean; catalog: Catalog; loading: boolean; extrasLoading: boolean; sending: boolean; stopping: boolean; uploading: boolean; goalSaving: boolean; uncertain: boolean; error: string; readError: string };
+type UploadTask = { id: string; file: File; status: 'pending' | 'uploading' | 'failed' | 'unknown'; error: string };
+type Draft = { text: string; attachments: Attachment[]; uploads: UploadTask[]; skills: Skill[]; references: ConversationReference[]; referenceSubmission?: {id:string;signature:string}; queued: QueuedMessage[]; answers: Record<string, string[]>; desired?: Settings; dirty: boolean; catalog: Catalog; loading: boolean; extrasLoading: boolean; sending: boolean; stopping: boolean; uploading: boolean; goalSaving: boolean; switching?:Settings; uncertain: boolean; error: string; readError: string };
 type ReloadDraft = Pick<Draft, 'text' | 'attachments' | 'skills' | 'references' | 'referenceSubmission' | 'queued' | 'answers' | 'desired' | 'dirty' | 'uncertain'>;
 const reloadKey = 'viewer-restart-drafts-v1';
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+const uncertainOutcome = (error: unknown) => /timed out|中断尚未确认|结果未知/i.test(message(error));
 const questionPrefix = (item: DeepReadonly<Pick<Item, 'questions'>>) => '回答 Codex 提问：\n' + (item.questions || []).map((q, i) => `${i + 1}. ${q.title}`).join('\n') + '\n\n';
 
-export function createViewerStore(client = createClient(), storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = viewerWindow().localStorage, options: { reloadOnRestart?: boolean } = {}) {
+export function createViewerStore(client = createClient(), storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = viewerWindow().localStorage, options: { reloadOnRestart?: boolean; sessionKey?: string; beforeReload?: () => void; hostName?: string; remote?: boolean } = {}) {
+  const restartDraftKey = options.sessionKey || reloadKey;
   const read = <T>(key: string, fallback: T): T => { try { return JSON.parse(storage.getItem(key) || 'null') ?? fallback; } catch { return fallback; } };
   const save = (key: string, value: unknown) => { try { if (value === undefined) storage.removeItem(key); else storage.setItem(key, JSON.stringify(value)); } catch {} };
   const state = reactive({
@@ -45,7 +49,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   const snapshots = new Map<string, number>();
   const syncing = new Map<string, Update[]>();
   const notified = new Set<string>();
+  const uploadQueue: { threadId: string; task: UploadTask; resolve: () => void }[] = [];
+  let uploading = false;
   let listLoaded = false;
+  let threadRead: Promise<void> | undefined;
   const refreshes = new Map<string, { running: boolean; dirty: boolean; promise: Promise<void> }>();
   function refresh(scope: string, read: () => Promise<void>, changed = false): Promise<void> {
     const pending = refreshes.get(scope);
@@ -75,17 +82,17 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (!state.drafts[id]) {
       const desired = read<Settings | undefined>('viewer-settings:' + id, undefined);
       let text = ''; try { text = storage.getItem('viewer-draft:' + id) || ''; } catch {}
-      state.drafts[id] = { text, attachments: [], skills: [], references: read<ConversationReference[]>('viewer-references:' + id, []), referenceSubmission: read('viewer-reference-submission:' + id, undefined), queued: read<QueuedMessage[]>('viewer-queued:' + id, []), answers: read<Record<string, string[]>>('viewer-answers:' + id, {}), desired, dirty: !!desired, catalog: emptyCatalog(), loading: false, extrasLoading: false, sending: false, stopping: false, uploading: false, goalSaving: false, uncertain: false, error: '', readError: '' };
+      state.drafts[id] = { text, attachments: [], uploads: [], skills: [], references: read<ConversationReference[]>('viewer-references:' + id, []), referenceSubmission: read('viewer-reference-submission:' + id, undefined), queued: read<QueuedMessage[]>('viewer-queued:' + id, []), answers: read<Record<string, string[]>>('viewer-answers:' + id, {}), desired, dirty: !!desired, catalog: emptyCatalog(), loading: false, extrasLoading: false, sending: false, stopping: false, uploading: false, goalSaving: false, uncertain: false, error: '', readError: '' };
     }
     return state.drafts[id];
   }
   let pageRestored = false;
   try {
-    const saved = viewerWindow().sessionStorage.getItem(reloadKey);
+    const saved = viewerWindow().sessionStorage.getItem(restartDraftKey);
     if (saved) {
       const drafts = JSON.parse(saved) as Record<string, ReloadDraft>;
       for (const [id, draft] of Object.entries(drafts)) Object.assign(draftFor(id), draft);
-      viewerWindow().sessionStorage.removeItem(reloadKey);
+      viewerWindow().sessionStorage.removeItem(restartDraftKey);
       pageRestored = true;
     }
   } catch { /* Browser storage can be unavailable; keep the existing drafts. */ }
@@ -107,7 +114,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   });
   const canSend = computed(() => {
     const d = draft.value;
-    if (state.permissionSaving===state.currentId || !current.value || current.value.readOnly || current.value.hybrid?.locked || !d || state.authExpired || state.restarting || state.restartPending || state.hydrating || d.readError || d.sending || d.stopping || d.uploading || d.goalSaving || d.uncertain) return false;
+    if (state.connection !== '已连接' || state.permissionSaving===state.currentId || !current.value || current.value.readOnly || current.value.hybrid?.locked || !d || state.authExpired || state.restarting || state.restartPending || state.hydrating || d.readError || d.sending || d.switching || d.stopping || d.uploading || d.uploads.length || d.goalSaving || d.uncertain) return false;
     const runtime=state.runtimes.find(r=>r.id===runtimeOf(current.value));
     if(runtime && !runtime.online)return false;
     if (active.value) return current.value.capabilities?.steer!==false && !!activeTurn.value;
@@ -150,8 +157,15 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       const job = begin(more ? 'more' : 'list'), previousNames = new Map(Object.values(state.entities).map(t => [t.id, t.name]));
       const revisions = { ...state.revisions };
       const loading = more ? 'moreLoading' : 'listLoading';
-      state[loading] = true; state.listError = '';
+      state[loading] = true;
+      const previous = threadRead;
+      let release!: () => void;
+      const current = threadRead = new Promise<void>(resolve => { release = resolve; });
       try {
+        // Refresh and pagination share one HTTP reader; read the cursor after earlier pages settle.
+        if (previous) await previous;
+        if (!job.valid()) return;
+        state.listError = '';
         const result = await client.request<{ data: Thread[]; nextCursor: string | null; runtimes?: RuntimeState[]; runtimeErrors?: Record<string,string> }>('/threads' + (more && state.cursor ? '?cursor=' + encodeURIComponent(state.cursor) : ''), undefined, job.signal);
         if (!job.valid()) return;
         if(result.runtimes)state.runtimes=result.runtimes;
@@ -175,7 +189,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
         if (more || !listLoaded) state.cursor = result.nextCursor;
         listLoaded = true;
       } catch (e) { if (job.valid()) state.listError = message(e); }
-      finally { if (job.valid()) state[loading] = false; }
+      finally { if (job.valid()) state[loading] = false; release(); if (threadRead === current) threadRead = undefined; }
     }, changed);
   }
   async function loadUsage(changed = false) {
@@ -325,11 +339,18 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   function apply(n: Update, scope?: string) {
     const id = scope || (typeof n.params.threadId === 'string' ? n.params.threadId : undefined);
     if (id && n.seq !== undefined && n.seq <= (snapshots.get(id) ?? -1)) return;
-    if (n.method === 'viewer/hybridChanged' && id && n.params.thread) {
+    if ((n.method === 'viewer/hybridChanged'||n.method==='viewer/hybridMetadata') && id && n.params.thread) {
       const thread=n.params.thread as Thread;
       resetRuntimeDraft(id,thread);
-      state.entities[id]=thread;
-      state.revisions[id]=(state.revisions[id]||0)+1;
+      const oldChoice=state.entities[id]?.nextSettings;
+      const previous=state.entities[id];
+      state.entities[id]=n.method==='viewer/hybridMetadata'&&previous
+        ? {...thread,turns:previous.turns,references:previous.references,referenceMessages:previous.referenceMessages,autoReviewFailure:previous.autoReviewFailure}
+        : thread;
+      if(JSON.stringify(thread.nextSettings)!==JSON.stringify(oldChoice)){
+        const d=draftFor(id);d.desired=thread.nextSettings||thread.settings;d.dirty=false;save('viewer-settings:'+id,undefined);
+      }
+      if(n.method!=='viewer/hybridMetadata')state.revisions[id]=(state.revisions[id]||0)+1;
       draftFor(id).uncertain=!!thread.executionUncertain;
       if(state.agentsVisible)void loadSubagents(true);
       return;
@@ -353,7 +374,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       }
       if (n.method === 'turn/started' || n.method === 'turn/completed' || (n.params.item as { type?: string } | undefined)?.type === 'userMessage') reconcileQueued(id);
       state.revisions[id] = (state.revisions[id] || 0) + 1;
-      if (n.method === 'thread/settings/updated' && !n.params.watchdogRunId && !draftFor(id).dirty) draftFor(id).desired = state.entities[id].settings;
+      if (n.method === 'thread/settings/updated' && !n.params.watchdogRunId && !draftFor(id).dirty) draftFor(id).desired = state.entities[id].nextSettings || state.entities[id].settings;
     }
     if (n.method === 'turn/completed' && id) {
       for (const [key, r] of Object.entries(state.requests)) if (r.params.threadId === id && (r.method !== 'mcpServer/elicitation/request' || r.params.turnId === (n.params.turn as Turn).id)) delete state.requests[key];
@@ -366,7 +387,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   function resetRuntimeDraft(id:string,thread:Thread) {
     const previous=state.entities[id];
     if(!previous || runtimeOf(previous)===runtimeOf(thread))return;
-    const d=draftFor(id);d.desired=thread.settings;d.dirty=false;d.skills=[];d.catalog=emptyCatalog();
+    const d=draftFor(id);d.desired=thread.settings;d.dirty=false;d.catalog=emptyCatalog();
     save('viewer-settings:'+id,undefined);
     void loadControls(id, false);
   }
@@ -387,7 +408,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       snapshots.set(id, result.seq);
       const d = draftFor(id); d.uncertain = !!result.uncertain || !!result.thread.executionUncertain; d.readError = '';
       reconcileQueued(id);
-      if (!d.dirty) d.desired = result.thread.settings;
+      if (!d.dirty) d.desired = result.thread.nextSettings || result.thread.settings;
       return true;
     } catch (e) { if (job.valid()) draftFor(id).readError = message(e); return false; }
     finally {
@@ -428,7 +449,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     state.listLoading = false; state.moreLoading = false;
     syncing.clear(); snapshots.clear();
     state.hydrating = false;
-    for (const d of Object.values(state.drafts)) { d.loading = false; d.extrasLoading = false; if (d.sending) d.uncertain = true; d.sending = false; d.stopping = false; d.uploading = false; d.goalSaving = false; }
+    for (const d of Object.values(state.drafts)) { d.loading = false; d.extrasLoading = false; if (d.sending) d.uncertain = true; d.sending = false; d.stopping = false; d.goalSaving = false; }
     state.replying = {};
     state.agentsLoading = false; state.agentLoading = false;
     state.usage = { weekly: null, resetCount: null };
@@ -533,10 +554,36 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (!alive || !draft.value) return;
     draft.value.queued = draft.value.queued.filter(q => q.id !== messageId); save('viewer-queued:' + state.currentId, draft.value.queued);
   }
-  function setSettings(settings: Settings) { if (!alive || !state.currentId) return; const d = draftFor(state.currentId); d.desired = settings; d.dirty = true; save('viewer-settings:' + state.currentId, settings); }
+  function modelPreset(id:string,model:string){
+    return read<Settings|undefined>('viewer-model-preset:'+id+':'+model,undefined);
+  }
+  function rememberModel(id:string,settings:Settings){
+    save('viewer-model-preset:'+id+':'+settings.model,settings);
+  }
+  async function selectModel(settings:Settings){
+    const t=current.value,id=t?.id;
+    if(!id||!t||!alive)return;
+    const d=draftFor(id);
+    if(d.switching)return;
+    const previous=d.desired||t.settings;if(previous)rememberModel(id,previous);
+    if((runtimeForModel(settings.model)===runtimeOf(t)&&!t.nextSettings)||active.value||t.goal?.status==='active'||d.queued.length){
+      setSettings(settings);return;
+    }
+    d.switching=settings;
+    try{
+      const result=await client.request<Snapshot & {selectionOnly?:boolean}>('/threads/'+encodeURIComponent(id)+'/model',{settings,deferIdle:true,selectionOnly:true});
+      if(!alive||archived.has(id))return;
+      if(result.selectionOnly){
+        if(result.seq>=lastSeq)apply({method:'viewer/hybridMetadata',params:{threadId:id,thread:result.thread},seq:result.seq});
+      }else await openThread(id,result);
+      rememberModel(id,settings);d.desired=settings;d.dirty=!result.thread.nextSettings;save('viewer-settings:'+id,d.dirty?settings:undefined);
+    }catch(e){report(e,id);await openThread(id);}
+    finally{d.switching=undefined;}
+  }
+  function setSettings(settings: Settings) { if (!alive || !state.currentId) return; const d = draftFor(state.currentId); rememberModel(state.currentId,settings); d.desired = settings; d.dirty = true; save('viewer-settings:' + state.currentId, settings); }
   async function saveGoal(update: GoalUpdate | null): Promise<boolean> {
     const id = state.currentId, d = draft.value, generation = connectionGeneration;
-    if (!alive || !id || !d || d.goalSaving || d.sending || d.stopping || state.hydrating || state.restarting || state.connection !== '已连接') return false;
+    if (!alive || !id || !d || d.goalSaving || d.sending || d.switching || d.stopping || state.hydrating || state.restarting || state.connection !== '已连接') return false;
     const desired = d.desired || current.value?.settings;
     d.goalSaving = true; d.error = '';
     try {
@@ -553,14 +600,53 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   function removeAttachment(id: string) { if (alive && draft.value) draft.value.attachments = draft.value.attachments.filter(a => a.id !== id); }
   async function addFiles(files: File[]) {
     if (!alive) return;
-    const id = state.currentId, d = draft.value, generation = connectionGeneration;
-    if (!id || !d || d.sending || state.hydrating || state.restarting || state.restartPending) { toast('请先选择任务，并等待提交或重启完成'); return; }
-    if (d.uploading) { toast('请等待当前上传完成'); return; }
-    if (d.attachments.length + files.length > 10) { toast('每轮最多 10 个附件'); return; }
-    d.uploading = true;
-    try { for (const file of files) { if (file.size > 25 * 1024 * 1024) throw new Error(`${file.name} 超过 25 MB`); const attachment = await client.upload(file); if (!alive || generation !== connectionGeneration) return; d.attachments.push(attachment); } }
-    catch (e) { if (generation === connectionGeneration) report(e, id); }
-    finally { if (alive && generation === connectionGeneration) d.uploading = false; }
+    const id = state.currentId, d = draft.value;
+    if (!id || !d || state.restarting || state.restartPending) { toast('请先选择任务，并等待重启完成'); return; }
+    await Promise.all(files.map(file => {
+      const task = reactive<UploadTask>({ id: crypto.randomUUID(), file, status: 'pending', error: '' });
+      d.uploads.push(task); return queueUpload(id, task);
+    }));
+  }
+  function queueUpload(threadId: string, task: UploadTask) {
+    const d = draftFor(threadId); task.status = 'pending'; task.error = ''; d.uploading = true;
+    const finished = new Promise<void>(resolve => uploadQueue.push({ threadId, task, resolve }));
+    void uploadFiles(); return finished;
+  }
+  async function uploadFiles() {
+    if (uploading || !alive) return;
+    uploading = true;
+    try {
+      while (alive && uploadQueue.length) {
+        const { threadId, task, resolve } = uploadQueue.shift()!, d = draftFor(threadId);
+        task.status = 'uploading';
+        try {
+          const attachment = await client.upload(task.file);
+          if (alive) { d.attachments.push(attachment); d.uploads = d.uploads.filter(item => item.id !== task.id); }
+        } catch (e) {
+          if (alive) {
+            task.status = uncertainOutcome(e) || !e || typeof e !== 'object' || !('status' in e) ? 'unknown' : 'failed';
+            task.error = message(e); report(e, threadId);
+          }
+        } finally {
+          d.uploading = d.uploads.some(item => item.status === 'pending' || item.status === 'uploading'); resolve();
+        }
+      }
+    } finally { uploading = false; }
+  }
+  function retryUpload(id: string) {
+    const d = draft.value, task = d?.uploads.find(item => item.id === id);
+    if (!alive || !d || !task || !['failed', 'unknown'].includes(task.status)) return Promise.resolve();
+    if (d.error === task.error) d.error = '';
+    return queueUpload(state.currentId, task);
+  }
+  function removeUpload(id: string) {
+    const d = draft.value, task = d?.uploads.find(item => item.id === id);
+    if (!alive || !d || !task || task.status === 'uploading') return;
+    if (d.error === task.error) d.error = '';
+    const index = uploadQueue.findIndex(item => item.task.id === id);
+    if (index >= 0) uploadQueue.splice(index, 1)[0]!.resolve();
+    d.uploads = d.uploads.filter(item => item.id !== id);
+    d.uploading = d.uploads.some(item => item.status === 'pending' || item.status === 'uploading');
   }
   async function send(action: 'steer' | 'interrupt' = 'steer', questionId?: string): Promise<boolean> {
     if (!alive || !canSend.value) return false;
@@ -618,29 +704,38 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       await openThread(id);
       if (result.goalWarning) report(result.goalWarning, id);
       return true;
-    } catch (e) { if (generation === connectionGeneration) { if (/timed out|中断尚未确认/i.test(message(e))) d.uncertain = true; report(e, id); } }
+    } catch (e) { if (generation === connectionGeneration) { if (uncertainOutcome(e)) d.uncertain = true; report(e, id); } }
     finally { if (alive && generation === connectionGeneration) d.sending = false; }
     return false;
   }
   async function reply(id: string, decision: string, answers: Record<string, unknown>) {
     const request = state.requests[id], generation = connectionGeneration;
-    if (!alive || !request || state.replying[id]) return;
+    if (!alive || !request || state.replying[id] || draftFor(String(request.params.threadId)).uncertain) return;
     state.replying[id] = true;
     try { await client.request('/requests/' + encodeURIComponent(id), { decision, answers }); if (alive && generation === connectionGeneration) delete state.requests[id]; }
-    catch (e) { if (generation === connectionGeneration) report(e, String(request.params.threadId)); }
+    catch (e) {
+      if (generation === connectionGeneration) {
+        const threadId = String(request.params.threadId);
+        report(e, threadId);
+        if (uncertainOutcome(e)) {
+          delete state.requests[id]; draftFor(threadId).uncertain = true;
+          if (!await openThread(threadId) && generation === connectionGeneration) delete state.requests[id];
+        }
+      }
+    }
     finally { if (alive && generation === connectionGeneration) delete state.replying[id]; }
   }
   async function interrupt() {
     const id = state.currentId, d = draft.value, generation = connectionGeneration;
-    if (!alive || !id || !d || d.sending || d.stopping || d.goalSaving) return;
+    if (!alive || !id || !d || d.sending || d.switching || d.stopping || d.goalSaving || d.uncertain || state.connection !== '已连接') return;
     d.stopping = true; d.error = '';
     try { await client.request(`/threads/${encodeURIComponent(id)}/interrupt`, {}); if (alive && generation === connectionGeneration) await openThread(id); }
-    catch (e) { if (generation === connectionGeneration) { if (/timed out|中断尚未确认/i.test(message(e))) d.uncertain = true; report(e, id); } }
+    catch (e) { if (generation === connectionGeneration) { if (uncertainOutcome(e)) d.uncertain = true; report(e, id); } }
     finally { if (alive && generation === connectionGeneration) d.stopping = false; }
   }
   async function restartBackend() {
     if (!alive || state.restarting || state.restartPending) return;
-    if (Object.values(state.drafts).some(d => d.sending || d.stopping || d.uploading || d.goalSaving || d.uncertain)) { toast('请等待提交或上传完成，并确认任务状态后再重启'); return; }
+    if (Object.values(state.drafts).some(d => d.sending || d.switching || d.stopping || d.uploads.length || d.goalSaving || d.uncertain)) { toast('请先完成或移除待处理附件，并确认任务状态后再重启'); return; }
     state.restartPending = true; state.error = '';
     try {
       const result = await client.request<{ epoch?: string }>('/restart', {});
@@ -661,15 +756,20 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (options.reloadOnRestart === false || typeof window === 'undefined') { toast('整个后端已重启并重新连接'); return; }
     try {
       // One-shot, per-tab handoff: localStorage alone mixes drafts from different tabs.
-      const drafts = Object.fromEntries(Object.entries(state.drafts).map(([id, { text, attachments, skills, references, referenceSubmission, queued, answers, desired, dirty, uncertain }]) =>
-        [id, { text, attachments, skills, references, referenceSubmission, queued, answers, desired, dirty, uncertain } satisfies ReloadDraft]));
-      viewerWindow().sessionStorage.setItem(reloadKey, JSON.stringify(drafts));
+      stashDrafts();
+      options.beforeReload?.();
       state.restartPending = true;
       viewerWindow().location.reload();
     } catch {
       state.restartPending = false;
       report(new Error('后端已重启，但无法暂存草稿以刷新页面；请先保存草稿和附件，再手动刷新'));
     }
+  }
+  function stashDrafts() {
+    if (Object.values(state.drafts).some(d => d.uploads.length)) throw new Error('请先完成或移除待处理附件，再刷新页面');
+    const drafts = Object.fromEntries(Object.entries(state.drafts).map(([id, { text, attachments, skills, references, referenceSubmission, queued, answers, desired, dirty, uncertain }]) =>
+      [id, { text, attachments, skills, references, referenceSubmission, queued, answers, desired, dirty, uncertain } satisfies ReloadDraft]));
+    viewerWindow().sessionStorage.setItem(restartDraftKey, JSON.stringify(drafts));
   }
   async function setSkillEnabled(id: string, skill: Skill, enabled: boolean) {
     if (!alive) return;
@@ -718,7 +818,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     agentTimer = setInterval(refreshAgents, 2000);
     if (typeof document !== 'undefined') viewerDocument().addEventListener('visibilitychange', refreshUsage);
   }
-  function dispose() { if (!alive) return; invalidate(); alive = false; client.dispose(); clearTimeout(toastTimer); clearTimeout(restartTimer); clearInterval(usageTimer); clearInterval(agentTimer); if (typeof document !== 'undefined') viewerDocument().removeEventListener('visibilitychange', refreshUsage); }
+  function dispose() { if (!alive) return; invalidate(); alive = false; client.dispose(); for (const item of uploadQueue.splice(0)) item.resolve(); clearTimeout(toastTimer); clearTimeout(restartTimer); clearInterval(usageTimer); clearInterval(agentTimer); if (typeof document !== 'undefined') viewerDocument().removeEventListener('visibilitychange', refreshUsage); }
   async function loadReferences(id=state.currentId) {
     if(!alive || !state.entities[id])return;
     return refresh('references:'+id,async()=>{
@@ -743,6 +843,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     await selectThread(sourceThreadId);if(state.currentId===sourceThreadId){state.targetTurn=position?.turnId || '';state.targetItem=position?.itemId || '';}
   }
   return {
+    apiUrl: (path: string) => client.url?.(path) || '/api' + path, hostName: options.hostName || '', remote: !!options.remote, stashDrafts,
     readDefaultPermissions:()=>client.request<{mode:'auto'|'manual'}>('/permissions/default'),
     saveDefaultPermissions:(mode:'auto'|'manual')=>client.request<{mode:'auto'|'manual'}>('/permissions/default',{mode},undefined,'PUT'),
     async resolveAutoReview(id:string,failureId:string,mode:'manual'|'bypass'|'dismiss'){
@@ -758,21 +859,14 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       try {return await client.request<PermissionSettings>(`/threads/${encodeURIComponent(id)}/permissions`,{mode},undefined,'PUT');}
       finally {state.permissionSaving='';}
     },
-    async agentAction(agentId:string,action:string,args:Obj={}){
-      const parentId=state.entities[agentId]?.hybrid?.agent?.parentId;
-      if(!parentId)throw new Error('此操作仅适用于 Viewer 派发的子任务');
-      const result=await client.request(`/threads/${encodeURIComponent(parentId)}/agents/${encodeURIComponent(agentId)}/${action}`,args);
-      await loadSubagents(true);await loadAgent(agentId);return result;
-    },
-    async recoverAgent(id:string,evidence?:string,outcome?:'completed'|'cancelled'|'failed'){await client.request(`/threads/${encodeURIComponent(id)}/recover`,{acknowledge:true,evidence,outcome});await loadAgent(id);},
-    async recoverExecution(evidence?:string,outcome?:'completed'|'cancelled'|'failed'){const id=state.currentId;await client.request(`/threads/${encodeURIComponent(id)}/recover`,{acknowledge:true,evidence,outcome});draftFor(id).referenceSubmission=undefined;save('viewer-reference-submission:'+id,undefined);await openThread(id);},
+    async recoverExecution(evidence?:string,outcome?:'completed'|'cancelled'|'failed',goalDelivery?:'received'|'missing'){const id=state.currentId;await client.request(`/threads/${encodeURIComponent(id)}/recover`,{acknowledge:true,evidence,outcome,goalDelivery});draftFor(id).referenceSubmission=undefined;save('viewer-reference-submission:'+id,undefined);await openThread(id);},
     async reloadSession(){await openThread(state.currentId);await loadControls();},
     async loadRuntimes(){try{const result=await client.request<{data:RuntimeState[]}>('/runtimes');if(alive)state.runtimes=result.data;}catch{/* Old backends retain Codex creation. */}},
     attachReference, removeReference, revokeReference, loadReferences, referenceTarget, jumpToReference,
     createReference: (target:string,sourceThreadId:string,kind:'snapshot'|'session',selected?:ReferencePosition[])=>client.request<{reference:ConversationReference}>(`/threads/${encodeURIComponent(target)}/references`,{sourceThreadId,kind,selected}),
     state: readonly(state), current: computed(() => current.value && readonly(current.value)), draft: computed(() => draft.value && readonly(draft.value)),
     threads: computed(() => readonly(threads.value)), approvals: computed(() => readonly(approvals.value)), active, canSend, contextBlocked,
-    start, dispose, receive, archiveThread, selectThread, loadThreads, loadControls, loadUsage, resetUsage, resync, report, toast, setText, setAnswer, questionResponse, setSettings, saveGoal, refreshGoal: () => openThread(state.currentId), toggleSkill, removeAttachment, addFiles, send, dismissQueued, reply, setSkillEnabled, createThread, rename,
+    start, dispose, receive, archiveThread, selectThread, loadThreads, loadControls, loadUsage, resetUsage, resync, report, toast, setText, setAnswer, questionResponse, setSettings, selectModel, modelPreset, saveGoal, refreshGoal: () => openThread(state.currentId), toggleSkill, removeAttachment, addFiles, retryUpload, removeUpload, send, dismissQueued, reply, setSkillEnabled, createThread, rename,
     status,
     agents, selectedAgent: computed(() => selectedAgent.value && readonly(selectedAgent.value)), loadSubagents, loadAgent, selectAgent, setAgentsVisible,
     loadWatchdogs, saveWatchdog, controlWatchdog, jumpToRun,
@@ -784,6 +878,9 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     newThreadOptions: (cwd: string, signal?: AbortSignal, runtimeId: RuntimeId = 'codex') => client.request<NewThreadOptions>('/thread-options?cwd=' + encodeURIComponent(cwd)+(runtimeId==='codex'?'':'&runtimeId='+runtimeId), undefined, signal),
     pickDirectory: (path?: string, signal?: AbortSignal) => client.request<{ path: string | null }>('/directories/pick', { path }, signal),
     preview: (threadId: string, target: string, signal?: AbortSignal) => client.request<Preview>('/files/preview?' + new URLSearchParams({ threadId, target }), undefined, signal),
+    resolveFile: (threadId: string, target: string) => client.request<{ path: string; line: number; column: number; kind: 'file' | 'directory' }>('/files/open', { threadId, target, resolveOnly: true }),
+    sendFile: (threadId: string, target: string, destinationHostId: string, operationId: string, directory?: string) => client.request<FileTransfer>('/files/send', { threadId, target, destinationHostId, operationId, ...(directory ? { directory } : {}) }),
+    fileTransfer: (id: string) => client.request<FileTransfer>('/files/transfers/' + encodeURIComponent(id)),
     openFile: (threadId: string, target: string) => { if (!alive) return Promise.resolve(); state.error = ''; return client.request('/files/open', { threadId, target }); },
     revealFile: (threadId: string, target: string) => { if (!alive) return Promise.resolve(); state.error = ''; return client.request('/files/reveal', { threadId, target }); },
   };

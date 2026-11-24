@@ -16,6 +16,20 @@ class Fake extends AppServer {
   override respond(id:unknown,result:Obj){this.replies.push({id,result});}
   override stop(){}
 }
+test('single Codex model catalog waits past dual-provider fallback',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const codex=new Fake(),adapter=new RuntimeServers(codex);
+ let release!: (value:Obj)=>void,reads=0;
+ codex.call=async()=>{reads++;return new Promise<Obj>(resolve=>{release=resolve;});};
+ const catalog=adapter.call('model/list',{limit:100,cursor:null});
+ await new Promise(setImmediate);
+ t.mock.timers.tick(2000);
+ release({data:[{model:'slow-native-model'}],nextCursor:null});
+ const result=await catalog;
+ assert.deepEqual(result.data,[{model:'slow-native-model',runtimeId:'codex'}]);
+ assert.deepEqual(result.runtimeErrors,{});
+ assert.equal(reads,1);
+});
 test('Google terminal errors expose the model rejection in both history and live events',async()=>{
  const google=new Fake(),adapter=new RuntimeServers(new Fake(),google);
  const turn={id:'failed',status:'failed',items:[],error:{message:'Agent execution terminated due to error.',additionalDetails:null},
@@ -53,27 +67,33 @@ test('late model and quota successes notify clients and are reusable without ano
   assert.equal(reads,3);
  }
 });
-test('slow catalog providers cannot block healthy results or multiply pending reads',async t=>{
+test('slow session pages reach callers without a catalog timeout or duplicate provider reads',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});
+ for(const method of ['thread/list','thread/loaded/list'])for(const slow of ['codex','antigravity']){
  const codex=new Fake(),google=new Fake(),adapter=new RuntimeServers(codex,google);
- let resolve!: (v:Obj)=>void,calls=0;
- google.call=async()=>{calls++;return new Promise<Obj>(r=>{resolve=r;});};
- codex.call=async()=>({data:[{id:'c',updatedAt:1}],nextCursor:null});
- const first=adapter.call('thread/list');
+ let resolve!: (v:Obj)=>void,calls=0,finished=false;
+ const data=(id:string)=>method==='thread/list'?[{id,updatedAt:1}]:[id];
+ const stalled=slow==='codex'?codex:google,healthy=slow==='codex'?google:codex;
+ stalled.call=async()=>{calls++;return new Promise<Obj>(r=>{resolve=r;});};
+ healthy.call=async()=>({data:data('healthy'),nextCursor:null});
+ const first=adapter.call(method).then(result=>{finished=true;return result;});
  await new Promise(setImmediate);
  t.mock.timers.tick(2000);
- const partial=await first;
- assert.deepEqual((partial.data as Obj[]).map(v=>v.id),['c']);
- assert.match(String((partial.runtimeErrors as Obj).antigravity),/响应过慢/);
- assert.ok(partial.nextCursor);
- const retry=adapter.call('thread/list',{cursor:partial.nextCursor});
+ await new Promise(setImmediate);
+ assert.equal(finished,false);
+ const retry=adapter.call(method);
  await new Promise(setImmediate);
  assert.equal(calls,1);
- resolve({data:[{id:'g'}],nextCursor:null});
- const recovered=await retry;
- assert.deepEqual((recovered.data as Obj[]).map(v=>v.id),['agy:g']);
- assert.equal(recovered.nextCursor,null);
- assert.equal(adapter.states().find(r=>r.id==='antigravity')?.error,undefined);
+ resolve({data:data('slow'),nextCursor:'next-page'});
+ const [result,repeated]=await Promise.all([first,retry]);
+ assert.deepEqual(result,repeated);
+ const ids=method==='thread/list'?(result.data as Obj[]).map(v=>v.id):result.data as string[];
+ assert.deepEqual(ids.sort(),slow==='codex'?['agy:healthy','slow']:['agy:slow','healthy']);
+ assert.deepEqual(result.runtimeErrors,{});
+ const cursor=JSON.parse(Buffer.from(String(result.nextCursor).split(':')[1],'base64url').toString());
+ assert.equal(cursor[slow],'next-page');
+ assert.equal(cursor[slow==='codex'?'antigravity':'codex'],false);
+ }
 });
 test('model and quota reads tolerate a stalled provider, while turn writes keep their acknowledgment',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});

@@ -4,10 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
+const staticDir = process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined;
 
 async function keyboardFocus(page:Page) {
   await page.locator('#conversation').focus();
-  for (const id of ['model','effort','mode','approval-mode','skills-button','goal-button','prompt']) {
+  for (const id of ['model','effort','service-tier','mode','approval-mode','skills-button','goal-button','prompt']) {
     await page.keyboard.press('Tab');
     const target=page.locator('#'+id);
     await expect(target).toBeFocused();
@@ -20,7 +21,7 @@ async function keyboardFocus(page:Page) {
     await expect(target).toHaveCSS('outline-style','solid');
     await expect(target).toHaveCSS('outline-width','2px');
     await expect(target).toHaveCSS('outline-color','rgb(217, 189, 145)');
-    if (['model','effort','mode','approval-mode'].includes(id)) {
+    if (['model','effort','service-tier','mode','approval-mode'].includes(id)) {
       await target.hover();
       await expect(target).toHaveCSS('border-top-color','rgb(217, 189, 145)');
     }
@@ -53,7 +54,7 @@ test('Chinese file links display, preview, copy and open native paths after Mark
   for (const file of [relative, literal]) await writeFile(path.join(root, file), '第一行\n目标行\n第三行');
   const opened: { path: string; line: number; column: number }[] = [];
   const revealed: typeof opened = [];
-  const app = await serve({ roots: [root], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0,
+  const app = await serve({ staticDir, roots: [root], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0,
     adapter: new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] }), opener: async (file,reveal) => { (reveal?revealed:opened).push(file); } });
   try {
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: app.origin });
@@ -113,7 +114,7 @@ test('Chinese file links display, preview, copy and open native paths after Mark
 test('reasoning summaries group while streaming and expand after completion, reload and in a second tab', async ({ page, context }, testInfo) => {
   const dir = await mkdtemp('/tmp/viewer-reasoning-');
   const adapter = new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
-  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
+  const app = await serve({ staticDir, roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
   try {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await page.setViewportSize({ width: 1920, height: 1080 }); await page.goto(app.launchUrl);
@@ -168,7 +169,7 @@ test('render, source copy, upload, approval and reconnect', async ({page,context
   const dir = await mkdtemp(path.join(os.tmpdir(),'viewer-browser-')); const root=path.join(dir,'project'); await mkdir(root);
   await writeFile(path.join(root,'sample.py'),'first line\ntarget line\nthird line');
   const opened:string[]=[];
-  const app = await serve({roots:[root],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter:new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]}),opener:async f=>{opened.push(`${f.path}:${f.line}`);}});
+  const app = await serve({staticDir,roots:[root],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter:new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]}),opener:async f=>{opened.push(`${f.path}:${f.line}`);}});
   try {
     await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:app.origin});
     await page.goto(app.launchUrl);
@@ -301,7 +302,7 @@ test('render, source copy, upload, approval and reconnect', async ({page,context
 
 test('bracket math streams, renders and copies its exact original source',async({page,context})=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'viewer-math-'));
-  const app=await serve({roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter:new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]})});
+  const app=await serve({staticDir,roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter:new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]})});
   try {
     await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:app.origin});
     await page.goto(app.launchUrl);await page.locator('#welcome-new').click();await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
@@ -349,7 +350,7 @@ test('two concurrent conversations retain both user inputs across reordered even
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message));
   const dir=await mkdtemp(path.join(os.tmpdir(),'viewer-concurrent-'));
   const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')],env:{...process.env,VIEWER_FAKE_REORDER_TURNS:'1'}});
-  const app=await serve({roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter});
+  const app=await serve({staticDir,roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter});
   try {
     await page.goto(app.launchUrl);const second=await context.newPage(); second.on('pageerror', e => errors.push(e.message)); await second.goto(app.origin);
     const pages=[page,second];const ids:string[]=[];
@@ -420,7 +421,7 @@ test('automatic titles, manual rename, cross-tab events and external refresh',as
     }
     return result;
   };
-  const app=await serve({roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter});
+  const app=await serve({staticDir,roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter});
   try{
     await page.goto(app.launchUrl);await expect(page.locator('#rename')).toBeHidden();
     await page.locator('#welcome-new').click();await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
@@ -462,7 +463,7 @@ for (const width of [1280,1920]) test(`long content, streaming and manual readin
   await writeFile(path.join(root,'sample.py'),'first line\ntarget line\nthird line');
   const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
   let deltas=0;adapter.on('notice',n=>{if(n.method==='item/agentMessage/delta')deltas++;});
-  const app=await serve({roots:[root],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter,opener:async()=>{throw new Error('Editor must not open');}});
+  const app=await serve({staticDir,roots:[root],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter,opener:async()=>{throw new Error('Editor must not open');}});
   try {
     await page.goto(app.launchUrl);
     await page.screenshot({path:`test-results/viewer-home-${width}.png`,fullPage:true});
@@ -556,7 +557,7 @@ for (const width of [1280,1920]) test(`long content, streaming and manual readin
 test('Gemini dollar math renders without consuming later prose',async({page})=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'viewer-gemini-math-'));
   const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
-  const app=await serve({roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,antigravity:false,adapter});
+  const app=await serve({staticDir,roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,antigravity:false,adapter});
   try {
     await page.goto(app.launchUrl);await page.locator('#welcome-new').click();await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
     const gemini=String.raw`$\rank(M)=1, M\in\R^n, \Col(Q_2)=\Null(B), \FutureOperator(B)$
