@@ -26,18 +26,20 @@ test('single Codex model catalog waits past dual-provider fallback',async t=>{
  t.mock.timers.tick(2000);
  release({data:[{model:'slow-native-model'}],nextCursor:null});
  const result=await catalog;
- assert.deepEqual(result.data,[{model:'slow-native-model',runtimeId:'codex'}]);
+ assert.deepEqual(result.data,[{model:'slow-native-model',runtimeId:'codex',supportsServiceTier:true}]);
  assert.deepEqual(result.runtimeErrors,{});
  assert.equal(reads,1);
 });
-test('Google terminal errors expose the model rejection in both history and live events',async()=>{
+test('Google terminal errors prefer the normalized message and fill missing legacy messages in history and notices',async()=>{
  const google=new Fake(),adapter=new RuntimeServers(new Fake(),google);
- const turn={id:'failed',status:'failed',items:[],error:{message:'Agent execution terminated due to error.',additionalDetails:null},
+ const turn={id:'failed',status:'failed',items:[],error:{additionalDetails:null},
    nativeStop:{error:{modelErrorMessage:'FAILED_PRECONDITION (code 400): User location is not supported for the API use.'}}};
- google.call=async()=>({thread:{id:'native',cwd:'/workspace',turns:[turn]}});
+ const normalized={...turn,id:'normalized',error:{...turn.error,message:'Normalized provider error'}};
+ google.call=async()=>({thread:{id:'native',cwd:'/workspace',turns:[turn,normalized]}});
  const result=await adapter.call('thread/read',{threadId:'agy:native'});
- const history=((result.thread as Obj).turns as Obj[])[0];
+ const [history,current]=(result.thread as Obj).turns as Obj[];
  assert.equal((history.error as Obj).message,turn.nativeStop.error.modelErrorMessage);
+ assert.deepEqual(current.error,normalized.error);
  const notices:Obj[]=[];adapter.on('notice',n=>notices.push(n));
  google.emit('notice',{method:'turn/completed',params:{threadId:'native',turn}});
  const live=(notices[0].params as Obj).turn as Obj;
@@ -118,6 +120,7 @@ test('dual app servers qualify identities and preserve request provenance',async
   const codex=new Fake(),google=new Fake(),adapter=new RuntimeServers(codex,google);
   const models=await adapter.call('model/list');
   assert.deepEqual((models.data as Obj[]).map(m=>m.model),['model','antigravity/model']);
+  assert.deepEqual((models.data as Obj[]).map(m=>m.supportsServiceTier),[true,false]);
   const started=await adapter.call('thread/start',{cwd:'/workspace',model:'antigravity/model'});
   assert.equal((started.thread as Obj).id,'agy:native');
   assert.equal((started.thread as Obj).runtimeId,'antigravity');

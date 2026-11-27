@@ -6,6 +6,7 @@ export const answer = '你好 **world**，公式 $\\frac{1}{2}$。\n\n[OpenAI](h
 const archived=new Set<string>();
 const threads = new Map<string, Thread>(); let next = 0;
 const ephemeral = new Set<string>();
+const readErrors = new Map<string, Obj>();
 const stateFile=process.env.VIEWER_FAKE_STATE;
 if(stateFile) {try{const state=JSON.parse(readFileSync(stateFile,'utf8'));for(const t of state.threads)threads.set(t.id,t);next=state.next;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}
 const send = (value: unknown) => {if(stateFile)writeFileSync(stateFile,JSON.stringify({threads:[...threads.values()].filter(t=>!ephemeral.has(t.id)),next}));return process.stdout.write(JSON.stringify(value) + '\n');};
@@ -26,27 +27,49 @@ x=F_C\!\left(\theta B[s+(1-s)e^{-q(A,x)\tau(A,K)}]\right).
 \]
 
 行内也支持 \(x=\frac{1}{2}\)，美元符号仍支持 $y^2$。`+'\n\n```text\n\\[这段代码不渲染\\]\n```';
+async function viewerTool(service: string, tokenEnv: string, params: Obj): Promise<{ isError?: boolean; content: { text: string }[] }> {
+  const prefix = `mcp_servers.viewer_${service}.url=`;
+  const urlArg = process.argv.find(arg => arg.startsWith(prefix));
+  if (!urlArg) throw Error('Viewer MCP has no configured URL for ' + service);
+  const response = await fetch(JSON.parse(urlArg.slice(prefix.length)), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: 'Bearer ' + process.env[tokenEnv] },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params }),
+  });
+  const body = await response.json();
+  if (!response.ok || body.error) throw Error(body.error?.message || body.error || response.statusText);
+  return body.result;
+}
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line); const p = m.params || {};
   if (!m.method) { waiting.get(String(m.id))?.(); waiting.delete(String(m.id)); return; }
   const reply = (result: unknown) => send({ id: m.id, result });
-  if (m.method === 'initialize') {nativeEventsExcluded=Array.isArray(p.capabilities?.optOutNotificationMethods)&&p.capabilities.optOutNotificationMethods.includes('native/event');return reply({});}
+  if (m.method === 'initialize') {
+    nativeEventsExcluded=Array.isArray(p.capabilities?.optOutNotificationMethods)&&p.capabilities.optOutNotificationMethods.includes('native/event');
+    return reply(process.env.VIEWER_FAKE_MEDIA === '1' ? { viewerImageRefs: true, mediaInputTypes: ['pdf', 42, 'audio'] } : {});
+  }
   if(m.method==='mock/largeFrame')return reply({text:'x'.repeat(32_000_001)});
+  if(m.method==='mock/unicodeSeparators')return reply({title:'DevSoR\u20292013',line:'A\u2028B'});
   if(m.method==='mock/nativeSnapshot'){
     if(!nativeEventsExcluded)notice('native/event',{event:{appStateUpdate:{text:'x'.repeat(35_450_488)}}});
     return reply({ready:true});
   }
   if (m.method === 'account/read') return reply({ account: { type:'chatgpt', planType:'pro' } });
   if (m.method === 'config/read') return reply({ config: { model:'mock', model_provider:'openai', approvals_reviewer:'auto_review', ...(process.env.VIEWER_FAKE_SERVICE_TIER ? {service_tier:process.env.VIEWER_FAKE_SERVICE_TIER} : {}) } });
-  if(m.method==='mock/context'){
-    void fetch(process.env.VIEWER_CONTEXT_URL!,{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+process.env.VIEWER_CONTEXT_TOKEN},body:JSON.stringify({name:p.name,arguments:p.arguments,_meta:p.noIdentity?{}:{threadId:p.threadId}})}).then(async r=>{const data=await r.json();if(r.ok)reply(data);else send({id:m.id,error:{message:data.error}});});return;
+  if (['mock/context', 'mock/references'].includes(m.method) || (m.method === 'mcpServer/tool/call' && p.server === 'viewer_references')) {
+    const context = m.method === 'mock/context';
+    void viewerTool(context ? 'context' : 'references', context ? 'VIEWER_CONTEXT_TOKEN' : 'VIEWER_REFERENCES_TOKEN', {
+      name: p.tool || p.name, arguments: p.arguments, _meta: p.noIdentity ? {} : { threadId: p.threadId },
+    }).then(result => {
+      if (m.method === 'mcpServer/tool/call') return reply(result);
+      if (result.isError) return send({ id: m.id, error: { message: result.content[0].text } });
+      return reply(JSON.parse(result.content[0].text));
+    }).catch(error => send({ id: m.id, error: { message: error.message } }));
+    return;
   }
   if (m.method === 'mcpServerStatus/list')return reply({data:process.env.VIEWER_FAKE_NO_REFERENCES?[]:[{name:'viewer_references',tools:Object.fromEntries(referenceTools.map(t=>[t.name,t]))}],nextCursor:null});
-  if ((m.method==='mcpServer/tool/call' && p.server==='viewer_references') || m.method==='mock/references') {
-    void fetch(process.env.VIEWER_REFERENCES_URL!,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.VIEWER_REFERENCES_TOKEN}`},body:JSON.stringify({name:p.tool || p.name,arguments:p.arguments,_meta:p.noIdentity?{}:{threadId:p.threadId}})}).then(async r=>{const value=await r.json();if(m.method==='mock/references'){if(r.ok)reply(value);else send({id:m.id,error:{message:value.error}});}else reply({isError:!r.ok,content:[{type:'text',text:JSON.stringify(value)}]});});return;
-  }
   if (m.method === 'account/rateLimits/read') return reply({ rateLimits: { limitId: 'codex', secondary: { usedPercent: 27, windowDurationMins: 10080, resetsAt: 1900000000 } }, rateLimitResetCredits: { availableCount: 2, credits: [] } });
-  if(m.method==='model/list')return reply({data:['mock','mock-fast'].map(model=>({model,displayName:model,supportsExperimentalContext:model==='mock',defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'}],serviceTiers:model==='mock'?[{id:'priority',name:'Fast',description:'2x speed, increased usage'}]:[],defaultServiceTier:null})),nextCursor:null});
+  if(m.method==='model/list')return reply({data:(process.env.VIEWER_FAKE_MODELS||'mock,mock-fast').split(',').map(model=>({model,displayName:model,supportsExperimentalContext:model==='mock',defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'}],serviceTiers:model==='mock'?[{id:'priority',name:'Fast',description:'2x speed, increased usage'}]:[],defaultServiceTier:null})),nextCursor:null});
   if(m.method==='collaborationMode/list')return reply({data:[{mode:'default',name:'Default'},{mode:'plan',name:'Plan'}]});
   if(m.method==='skills/list')return reply({data:p.cwds.map((cwd:string)=>({cwd,skills:[{name:'sample-skill',path:'/mock/skills/sample/SKILL.md',description:'A test skill',enabled}],errors:[]}))});
   if(m.method==='skills/config/write'){enabled=p.enabled;return reply({effectiveEnabled:enabled});}
@@ -59,6 +82,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     return reply({ data: [...threads.values()].filter(t => !archived.has(t.id) && (!p.ancestorThreadId || descendant(t)) && (!p.sourceKinds || p.sourceKinds.includes(t.parentThreadId ? 'subAgentThreadSpawn' : 'appServer'))), nextCursor: null });
   }
   if(m.method==='thread/archive'){archived.add(p.threadId);notice('thread/archived',{threadId:p.threadId});return reply({});}
+  if(m.method==='thread/unsubscribe'||m.method==='thread/unload')return reply({});
   if (m.method === 'thread/loaded/list') return reply({ data: [...threads.keys()], nextCursor: null });
   if (m.method === 'thread/start') {
     const serviceTier=p.serviceTier ?? process.env.VIEWER_FAKE_SERVICE_TIER;
@@ -125,7 +149,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     return reply({ thread: t });
   }
   if (m.method === 'mock/watchdog' && t) {
-    void fetch(process.env.VIEWER_WATCHDOG_URL!,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.VIEWER_WATCHDOG_TOKEN}`},body:JSON.stringify({name:p.name,arguments:p.arguments,_meta:{threadId:t.id}})}).then(async r=>{const value=await r.json();if(r.ok)reply(value);else send({id:m.id,error:{message:value.error}});});return;
+    void viewerTool('watchdogs', 'VIEWER_WATCHDOG_TOKEN', { name: p.name, arguments: p.arguments, _meta: { threadId: t.id } })
+      .then(result => result.isError ? send({ id: m.id, error: { message: result.content[0].text } }) : reply(JSON.parse(result.content[0].text)))
+      .catch(error => send({ id: m.id, error: { message: error.message } }));
+    return;
   }
   if (m.method === 'mock/question' && t) {
     const turn = t.turns!.at(-1)!;
@@ -158,7 +185,14 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if(m.method==='thread/unload')return reply({});
   if(m.method==='thread/name/set' && t){t.name=p.name;notice('thread/name/updated',{threadId:t.id,threadName:t.name});return reply({});}
+  if (m.method === 'mock/threadReadError' && t) {
+    if (p.error) readErrors.set(t.id, p.error);
+    else readErrors.delete(t.id);
+    return reply({});
+  }
   if (m.method === 'thread/read' || m.method === 'thread/resume') {
+    const error = m.method === 'thread/read' && readErrors.get(p.threadId);
+    if (error) return send({ id: m.id, error });
     // Like native loaded threads, resume returns existing settings; updates use their own RPC.
     if(m.method==='thread/read' && process.env.VIEWER_FAKE_UNMATERIALIZED_READ==='1' && t?.turns?.length===0 && !ephemeral.has(t.id))return send({id:m.id,error:{code:-32600,message:'rollout at /mock/rollout-'+t.id+'.jsonl is empty'}});
     if(m.method==='thread/resume' && process.env.VIEWER_FAKE_UNMATERIALIZED_RESUME==='1' && t?.turns?.length===0 && !ephemeral.has(t.id))return send({id:m.id,error:{code:-32600,message:'no rollout found for thread before first user message'}});
@@ -221,7 +255,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     const watchdogRun=/^\[Scheduled Watchdog check\][\s\S]*?\nRun ID: ([\w-]+)/.exec(String(p.input[0]?.text));
     if(watchdogRun && !String(p.input[0]?.text).includes('watchdog-no-report')) {
       const adaptive = String(p.input[0]?.text).includes('watchdog-adaptive') ? { next: { revision: Number(/\nRevision: (\d+)/.exec(String(p.input[0]?.text))?.[1]), delayMinutes: 10, intervalMinutes: 30, prompt: 'updated inspection instructions' } } : {};
-      const report=()=>fetch(process.env.VIEWER_WATCHDOG_URL!,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.VIEWER_WATCHDOG_TOKEN}`},body:JSON.stringify({name:'watchdog_report',arguments:{runId:watchdogRun[1],outcome:String(p.input[0]?.text).includes('watchdog-continue')?'continue':'complete',...adaptive},_meta:{threadId:t.id}})}).then(finish);
+      const report=()=>viewerTool('watchdogs','VIEWER_WATCHDOG_TOKEN',{name:'watchdog_report',arguments:{runId:watchdogRun[1],outcome:String(p.input[0]?.text).includes('watchdog-continue')?'continue':'complete',...adaptive},_meta:{threadId:t.id}}).then(finish);
       if(String(p.input[0]?.text).includes('watchdog-approval')) {const id='approval-'+next;waiting.set(id,()=>{void report();});send({id,method:'item/commandExecution/requestApproval',params:{threadId:t.id,turnId:turn.id,itemId:'cmd',command:'read remote status',availableDecisions:['accept','decline','cancel']}});}
       else if(String(p.input[0]?.text).includes('watchdog-hold'))waiting.set('tool-'+turn.id,()=>{void report();});else void report();
     } else if (p.input[0]?.text === 'reasoning-stream') {

@@ -14,12 +14,30 @@ export function string(value: unknown): string {
 export type AsyncQuestion = { title: string; options?: string[] | null };
 export type FileUpdateChange = { path: string; kind: { type: 'add' | 'delete' } | { type: 'update'; move_path?: string | null }; diff: string };
 export type Item = { id: string; type: string; text?: string; content?: Obj[]; summary?: string[]; delivery?: 'async' | null; questions?: AsyncQuestion[] | null; command?: string; aggregatedOutput?: string; changes?: FileUpdateChange[]; status?: string; viewerState?: string; startedAt?: number; [key: string]: unknown };
-export type Mode = 'default' | 'plan' | 'commander';
+export type BuiltinMode = 'default' | 'plan' | 'commander' | 'judge';
+export type Mode = BuiltinMode | (string & {});
+export type ModeOption = { mode: string; name: string; label?: string; hub?: boolean };
 export const COMMANDER_MARKER = '<!-- viewer-mode:commander -->';
-export function modeLabel(mode: Mode | string | undefined, full = false): string {
+const HUB_MODE_ID = /^[a-z][a-z0-9_-]{0,31}$/;
+const MODE_MARKER_RE = /^<!-- viewer-mode:([a-z][a-z0-9_-]{0,31}) -->/;
+export function viewerModeMarker(mode: string): string { return `<!-- viewer-mode:${mode} -->`; }
+export function isValidMode(mode: unknown): mode is Mode {
+  return typeof mode === 'string' && (mode === 'default' || mode === 'plan' || HUB_MODE_ID.test(mode));
+}
+export function isHubMode(mode: string | undefined | null): boolean {
+  return typeof mode === 'string' && mode !== 'default' && mode !== 'plan' && HUB_MODE_ID.test(mode);
+}
+export function modelSupportsMode(model: Pick<Model, 'supportedModes'> | undefined, mode: string): boolean {
+  if (!model?.supportedModes) return true;
+  return model.supportedModes.includes(mode) || (isHubMode(mode) && model.supportedModes.includes('default'));
+}
+export function modeLabel(mode: Mode | string | undefined, full = false, catalog?: readonly ModeOption[]): string {
   if (mode === 'plan') return full ? 'Plan · 规划' : 'Plan';
   if (mode === 'commander') return full ? 'Commander · 指挥' : 'Commander';
-  return full ? '普通 · 执行' : '普通';
+  if (mode === 'judge') return full ? 'Judge · 评委' : 'Judge';
+  if (mode === undefined || mode === 'default') return full ? '普通 · 执行' : '普通';
+  const entry = catalog?.find(m => m.mode === mode);
+  return (full ? (entry?.label || entry?.name) : entry?.name) || mode;
 }
 export function modeFromCollaboration(value: unknown, fallback: Mode = 'default'): Mode {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return fallback;
@@ -27,7 +45,11 @@ export function modeFromCollaboration(value: unknown, fallback: Mode = 'default'
   if (cm.mode === 'plan') return 'plan';
   if (cm.settings && typeof cm.settings === 'object' && !Array.isArray(cm.settings)) {
     const instructions = (cm.settings as Obj).developer_instructions;
-    return typeof instructions === 'string' && instructions.startsWith(COMMANDER_MARKER) ? 'commander' : 'default';
+    if (typeof instructions === 'string') {
+      const match = MODE_MARKER_RE.exec(instructions);
+      if (match && isHubMode(match[1])) return match[1];
+    }
+    return 'default';
   }
   return cm.mode === 'default' ? 'default' : fallback;
 }
@@ -43,8 +65,8 @@ export function goalFrom(value: unknown, threadId: string): ThreadGoal | null {
       ['tokensUsed', 'timeUsedSeconds', 'createdAt', 'updatedAt'].some(k => !(k === 'tokensUsed' && g[k] === null) && (typeof g[k] !== 'number' || !Number.isFinite(g[k]) || Number(g[k]) < 0))) throw new Error('无效 Goal 数据');
   return g as ThreadGoal;
 }
-export type Model = { goalsInPlan?:boolean; runtimeId?:RuntimeId; supportedModes?:string[]; model:string; displayName:string; supportedReasoningEfforts:{reasoningEffort:string}[]; defaultReasoningEffort:string; serviceTiers?:{id:string;name:string;description:string}[]; defaultServiceTier?:string | null; isDefault?:boolean; supportsExperimentalContext?:boolean | null };
-export type NewThreadOptions = { models: Model[]; defaultModel: string; contextReason: string; configureAfterCreation?: boolean };
+export type Model = { goalsInPlan?:boolean; runtimeId?:RuntimeId; supportedModes?:readonly string[]; model:string; displayName:string; supportedReasoningEfforts:{reasoningEffort:string}[]; defaultReasoningEffort:string; supportsServiceTier?:boolean; serviceTiers?:{id:string;name:string;description:string}[]; defaultServiceTier?:string | null; isDefault?:boolean; supportsExperimentalContext?:boolean | null };
+export type NewThreadOptions = { models: Model[]; defaultModel: string; contextReason: string };
 export type Skill = { name:string; path:string; description:string; enabled:boolean; scope?:string };
 export type Turn = { id: string; status: string; items: Item[]; retryMessage?: string; error?: unknown; operationId?: string };
 export type TokenCounts = { totalTokens:number; inputTokens?:number; cachedInputTokens?:number; outputTokens?:number; reasoningOutputTokens?:number };
@@ -68,9 +90,10 @@ export function usageFrom(result: Obj): Usage {
     ...(buckets && ('antigravity-google' in buckets || 'antigravity-external' in buckets) ? { antigravity: { google: group('antigravity-google'), external: group('antigravity-external') } } : {}),
     ...(result.runtimeErrors ? { errors: result.runtimeErrors as Record<string, string> } : {}) };
 }
-export type Thread = Partial<ReferenceData> & { nextSettings?:Settings; id: string; cwd: string; readOnly?: boolean; autoReviewFailure?: AutoReviewFailure | null; nativeRuntime?: string; hybrid?: HybridInfo; agentState?: string; runtimeId?: RuntimeId; nativeSessionId?: string; capabilities?: RuntimeCapabilities; runtimeError?: string; executionUncertain?: boolean; parentThreadId?: string | null; source?: string | Obj; agentNickname?: string | null; agentRole?: string | null; projectRoot?:string; settings?:Settings; contextManagement?:boolean; approvalsReviewer?:'user'|'auto_review'; name?: string | null; preview?: string; updatedAt?: number; status?: { type: string; activeFlags?: string[] }; turns?: Turn[]; tokenUsage?: TokenUsage; goal?: ThreadGoal | null; goalError?: string };
+export type Thread = Partial<ReferenceData> & { nextSettings?:Settings; id: string; cwd: string; readOnly?: boolean; autoReviewFailure?: AutoReviewFailure | null; nativeRuntime?: string; hybrid?: HybridInfo; agentState?: string; model?: string; agentTask?: string; agentWorkflow?: boolean; runtimeId?: RuntimeId; nativeSessionId?: string; capabilities?: RuntimeCapabilities; runtimeError?: string; executionUncertain?: boolean; parentThreadId?: string | null; source?: string | Obj; agentNickname?: string | null; agentRole?: string | null; projectRoot?:string; settings?:Settings; contextManagement?:boolean; approvalsReviewer?:'user'|'auto_review'; name?: string | null; preview?: string; updatedAt?: number; status?: { type: string; activeFlags?: string[] }; turns?: Turn[]; tokenUsage?: TokenUsage; goal?: ThreadGoal | null; goalError?: string };
 export type Notice = { method: string; params: Obj };
-export type PendingRequest = { id: string; method: string; params: Obj; windows: boolean; windowsEvidence?:string[] };
+export type PendingRequestSubagent = { threadId: string; role?: string | null; model?: string | null; runtimeId?: RuntimeId; workflow?: boolean };
+export type PendingRequest = { id: string; method: string; params: Obj; windows: boolean; windowsEvidence?:string[]; rootThreadId?: string; subagent?: PendingRequestSubagent };
 export function shortTitle(text: string): string {
   const line = text.trim().split(/\r?\n/).find(line => line.trim()) || '';
   const chars = Array.from(line.replace(/^\s{0,3}#{1,6}\s+/, '').replace(/\s+/g, ' ').trim());
@@ -82,7 +105,7 @@ export function mergeThreadMetadata(target: Thread, source: Thread): void {
   if (source.name !== undefined) target.name = source.name;
   if (source.preview || !target.preview) target.preview = source.preview;
   if (source.projectRoot !== undefined) target.projectRoot = source.projectRoot;
-  for (const key of ['parentThreadId', 'source', 'agentNickname', 'agentRole', 'runtimeId', 'nativeSessionId', 'capabilities', 'hybrid', 'agentState', 'readOnly', 'nativeRuntime', 'autoReviewFailure'] as const) if (source[key] !== undefined) Object.assign(target, { [key]: source[key] });
+  for (const key of ['parentThreadId', 'source', 'agentNickname', 'agentRole', 'runtimeId', 'nativeSessionId', 'capabilities', 'hybrid', 'agentState', 'model', 'agentTask', 'agentWorkflow', 'readOnly', 'nativeRuntime', 'autoReviewFailure'] as const) if (source[key] !== undefined) Object.assign(target, { [key]: source[key] });
   target.updatedAt = Math.max(target.updatedAt || 0, source.updatedAt || 0);
 }
 export function threadFrom(value: unknown): Thread {

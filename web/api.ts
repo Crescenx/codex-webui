@@ -1,10 +1,10 @@
 import type { ReferenceCapabilities } from "../shared/references.ts";
-import type { Model, Notice, PendingRequest, Skill, Thread } from '../shared/protocol.ts';
+import type { ModeOption, Model, Notice, PendingRequest, Skill, Thread } from '../shared/protocol.ts';
 import type { RuntimeCapabilities } from '../shared/runtime.ts';
 
-export type PermissionSettings = { mode: 'auto' | 'manual' | 'bypass' | null; approvalsReviewer: 'user' | 'auto_review'; effectiveOn: 'nextTurn'; defaultMode?:'auto'|'manual' };
+export type PermissionSettings = { mode: 'auto' | 'manual' | 'bypass' | null; networkAccess?: boolean | null; effectiveNetworkAccess?: boolean; defaultNetworkAccess?: boolean; approvalsReviewer: 'user' | 'auto_review'; effectiveOn: 'nextTurn'; defaultMode?:'auto'|'manual' };
 export type Attachment = { id: string; name: string; mime: string; size: number };
-export type Catalog = { capabilities?: Partial<RuntimeCapabilities> & { references?: ReferenceCapabilities }; models: Model[]; modes: { mode: string; name: string }[]; skills: Skill[]; errors: Record<string, string>; skillErrors: unknown[] };
+export type Catalog = { capabilities?: Partial<RuntimeCapabilities> & { references?: ReferenceCapabilities }; models: Model[]; modes: ModeOption[]; skills: Skill[]; errors: Record<string, string>; skillErrors: unknown[] };
 export type Snapshot = { thread: Thread; requests: PendingRequest[]; uncertain?: boolean; seq: number };
 export type Update = Notice & { seq?: number };
 export type Directories = { roots: string[]; path: string | null; directories: string[] };
@@ -13,12 +13,13 @@ export type ViewerClient = {
   url?: (path: string) => string;
   request<T>(path: string, data?: unknown, signal?: AbortSignal, method?: 'POST' | 'PUT'): Promise<T>;
   upload(file: File): Promise<Attachment>;
-  subscribe(update: (notice: Update, eventId: string) => void, connection: (online: boolean) => void, error: (error: unknown) => void): void;
+  subscribe(update: (notice: Update, eventId: string) => void, connection: (online: boolean) => void, error: (error: unknown) => void, shouldRetry?: () => boolean): void;
+  reconnect?: () => void;
   dispose(): void;
 };
 
 // Each application owns its connection and pending reads; importing this module does nothing.
-export function createClient(base = '/api'): ViewerClient {
+export function createClient(base = '/api', { autoReconnect = true }: { autoReconnect?: boolean } = {}): ViewerClient {
   const pending = new Set<AbortController>();
   let events: EventSource | undefined;
   let disposed = false;
@@ -26,6 +27,7 @@ export function createClient(base = '/api'): ViewerClient {
   let report: (error: unknown) => void = () => {};
   let checkingConnection: Promise<void> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let reconnect: (() => void) | undefined;
   async function request<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
     if (disposed) throw new DOMException('Client disposed', 'AbortError');
     if (unauthorized) throw unauthorized;
@@ -52,16 +54,27 @@ export function createClient(base = '/api'): ViewerClient {
     upload(file: File) {
       return request<Attachment>('/attachments?name=' + encodeURIComponent(file.name), { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
     },
-    subscribe(update: (notice: Update, eventId: string) => void, connection: (online: boolean) => void, error: (error: unknown) => void) {
+    reconnect: () => reconnect?.(),
+    subscribe(update, connection, error, shouldRetry) {
       clearTimeout(retry); events?.close(); events = undefined;
       report = error;
+      let manual = false;
       function connect() {
         if (disposed || unauthorized) return;
         const stream = events = new EventSource(base + '/events');
         const current = () => !disposed && !unauthorized && events === stream;
-        stream.onopen = () => { if (current()) connection(true); };
+        stream.onopen = () => { if (current()) { manual = false; connection(true); } };
         stream.onerror = () => {
           if (!current()) return;
+          if (!autoReconnect && !manual) {
+            stream.close(); events = undefined;
+            connection(false);
+            if (shouldRetry?.()) {
+              clearTimeout(retry);
+              retry = setTimeout(() => { if (shouldRetry()) connect(); }, 2000);
+            }
+            return;
+          }
           connection(false);
           // HTTP 503 closes EventSource permanently; check authentication before reopening it.
           const probe = checkingConnection ||= request<void>('/watchdogs').catch(() => {}).finally(() => { checkingConnection = undefined; });
@@ -76,10 +89,16 @@ export function createClient(base = '/api'): ViewerClient {
           catch (e) { error(e); }
         });
       }
+      reconnect = () => {
+        if (disposed || unauthorized) return;
+        clearTimeout(retry); events?.close();
+        manual = !shouldRetry?.();
+        connect();
+      };
       connect();
     },
     dispose() {
-      disposed = true; clearTimeout(retry); events?.close(); events = undefined;
+      disposed = true; reconnect = undefined; clearTimeout(retry); events?.close(); events = undefined;
       for (const controller of pending) controller.abort();
       pending.clear();
     },

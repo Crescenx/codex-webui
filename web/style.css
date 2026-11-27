@@ -209,6 +209,11 @@ a:hover {
 .agent-state[data-state='completed'] { color: var(--status-success); }
 .agent-task, .agent-summary { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
 .agent-parent { font-size: 12px; }
+.agent-meta { font-size: 11px; overflow-wrap: anywhere; }
+.agent-pill { font-size: 11px; padding: 1px 6px; border: 1px solid var(--border-medium); border-radius: 999px; color: var(--text-secondary); white-space: nowrap; }
+.rail-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.subagent-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px; margin: 0 16px 8px; border: 1px solid var(--border-medium); border-radius: 8px; background: var(--bg-elevated); font-size: 13px; color: var(--text-secondary); }
+.subagent-banner-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .agent-detail { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 180px; border-top: 1px solid var(--border-medium); background: var(--bg-app); }
 .agent-detail .conversation { padding: 16px; }
 .agent-detail .message { max-width: 100%; margin-bottom: 22px; }

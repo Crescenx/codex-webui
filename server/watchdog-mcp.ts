@@ -1,20 +1,11 @@
-import { createInterface } from 'node:readline';
-import { request } from 'node:http';
-import { fileURLToPath } from 'node:url';
+import type { RuntimeId } from '../shared/runtime.ts';
+import { mcpLaunch } from './viewer-mcp.ts';
 
-export function watchdogLaunch(endpoint: string, token: string) {
-  return {
-    args: [
-      '-c', `mcp_servers.viewer_watchdogs.command=${JSON.stringify(process.execPath)}`,
-      '-c', `mcp_servers.viewer_watchdogs.args=${JSON.stringify([fileURLToPath(import.meta.url)])}`,
-      // This built-in server manages local schedules. Executed checks retain native command/file approvals.
-      '-c', 'mcp_servers.viewer_watchdogs.default_tools_approval_mode="approve"',
-      '-c', 'mcp_servers.viewer_watchdogs.env_vars=["VIEWER_WATCHDOG_URL","VIEWER_WATCHDOG_TOKEN"]',
-    ],
-    env: { VIEWER_WATCHDOG_URL: endpoint, VIEWER_WATCHDOG_TOKEN: token },
-  };
+export function watchdogLaunch(runtime: RuntimeId, origin: string, token: string) {
+  return mcpLaunch('watchdogs', runtime, origin, 'VIEWER_WATCHDOG_TOKEN', token);
 }
 
+export const watchdogInstructions = 'Use watchdog_create when the user explicitly requests recurring or one-off scheduled work. Read watchdog_list for the backend timezone. Derive a durable prompt from the current conversation. Scheduled checks must call watchdog_report.';
 const string = { type: 'string' }, id = { id: string }, revision = { revision: { type: 'integer', minimum: 1 } };
 const schema = (properties: object, required: string[]) => ({ type: 'object', properties, required, additionalProperties: false });
 const time = { ...string, pattern: '^([01]\\d|2[0-3]):[0-5]\\d$', description: 'HH:mm in the backend timezone returned by watchdog_list' };
@@ -33,32 +24,3 @@ export const watchdogTools = [
   { name: 'watchdog_control', description: 'At the user\'s request, pause, resume, run_now, or delete a watchdog in THIS conversation. Read watchdog_list first for the latest revision. Delete is also allowed during a scheduled check; other management actions are not. Pause/delete cancel future checks and preserve history without interrupting the active turn. Resume waits one interval or until the next calendar appointment; an unfinished overdue one-off runs when idle. A completed one-off requires a changed future time before resume, or an explicit run_now to repeat it. run_now waits for idle; it resets fixed-interval timing but preserves recurring calendar anchors.', inputSchema: schema({ ...id, ...revision, action: { enum: ['pause','resume','run_now','delete'] } }, ['id','revision','action']) },
   { name: 'watchdog_report', description: 'Required at the end of a scheduled watchdog turn, including after deletion. continue schedules another check, complete ends the monitoring objective, needs_input pauses for user action. Optionally supply next to adapt timing or future instructions within the saved scope: e.g. next:{revision:3,delayMinutes:10} for a one-time backoff, or next:{revision:3,intervalMinutes:10} for a persistent interval. Use this instead of watchdog_update during a scheduled check. A one-off ends unless next explicitly schedules another occurrence. Write findings in the conversation; summary is optional. The result and adaptive plan are provisional until native success; failures override them. If a concurrent edit rejects next, report the outcome without next and retain the user\'s plan.', inputSchema: schema({ runId: string, outcome: { enum: ['continue','complete','needs_input'] }, summary: string, next }, ['runId','outcome']) },
 ];
-
-async function call(params: Record<string, unknown>) {
-  const endpoint = process.env.VIEWER_WATCHDOG_URL, token = process.env.VIEWER_WATCHDOG_TOKEN;
-  if (!endpoint || !token) throw new Error('Watchdog bridge is not configured');
-  // Direct loopback HTTP deliberately ignores proxy environment variables.
-  return new Promise<unknown>((resolve,reject) => {
-    const req = request(endpoint, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, timeout: 30000 }, res => {
-      let data=''; res.setEncoding('utf8'); res.on('data', part => { data+=part; if (data.length>2_000_000) req.destroy(new Error('Response too large')); });
-      res.on('end', () => { try { const value=JSON.parse(data); if (res.statusCode!==200) reject(new Error(value.error || 'Watchdog request failed')); else resolve(value); } catch(error) { reject(error); } });
-      res.on('error',reject);
-    });
-    req.on('error',reject); req.on('timeout',()=>req.destroy(new Error('Watchdog request timed out; read state before retrying'))); req.end(JSON.stringify(params));
-  });
-}
-
-if (process.argv[1] && import.meta.url === new URL(process.argv[1], 'file:').href) {
-  const lines=createInterface({input:process.stdin});
-  lines.on('line', line => { void (async()=>{
-    let msg: { id?: unknown; method?: string; params?: Record<string,unknown> };
-    try { msg=JSON.parse(line); } catch { return; }
-    if (msg.id===undefined) return;
-    const send=(result:unknown)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,result})+'\n');
-    if(msg.method==='initialize') { send({protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'viewer_watchdogs',version:'1.0.0'},instructions:'Use watchdog_create when the user explicitly requests recurring or one-off scheduled work. Read watchdog_list for the backend timezone. Derive a durable prompt from the current conversation. Scheduled checks must call watchdog_report.'}); return; }
-    if(msg.method==='ping') {send({});return;}
-    if(msg.method==='tools/list') {send({tools:watchdogTools});return;}
-    if(msg.method==='tools/call') {try {send({content:[{type:'text',text:JSON.stringify(await call(msg.params || {}))}]});} catch(error) {send({isError:true,content:[{type:'text',text:error instanceof Error?error.message:String(error)}]});}return;}
-    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:msg.id,error:{code:-32601,message:'Unsupported method'}})+'\n');
-  })(); });
-}

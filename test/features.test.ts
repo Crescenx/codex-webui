@@ -209,8 +209,8 @@ test('controls, scoped skill writes, settings and default application endpoint',
     const login=await fetch(app.launchUrl,{redirect:'manual'});const cookie=login.headers.get('set-cookie')!.split(';')[0];
     const request=(url:string,data?:unknown)=>fetch(app.origin+'/api'+url,{method:data===undefined?'GET':'POST',headers:{cookie,origin:app.origin,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data)});
     const {thread}=await (await request('/threads',{cwd:dir})).json();const threadId=thread.id;
-    const catalog=await (await request('/controls?threadId='+threadId)).json();assert.equal(catalog.models.length,2);assert.equal(catalog.modes.length,3);
-    assert.deepEqual(catalog.modes.map((m:{mode:string})=>m.mode),['default','plan','commander']);
+    const catalog=await (await request('/controls?threadId='+threadId)).json();assert.equal(catalog.models.length,2);assert.equal(catalog.modes.length,4);
+    assert.deepEqual(catalog.modes.map((m:{mode:string})=>m.mode),['default','plan','commander','judge']);
     const skill=catalog.skills[0];assert.equal((await request('/skills/config',{threadId,path:'/unknown',enabled:false})).status,403);
     assert.equal((await (await request('/skills/config',{threadId,path:skill.path,enabled:false})).json()).effectiveEnabled,false);
     assert.equal((await request(`/threads/${threadId}/turns`,{text:'x',attachments:[],skills:[skill.path]})).status,400);
@@ -229,6 +229,29 @@ test('controls, scoped skill writes, settings and default application endpoint',
     assert.equal((await request(`/threads/${threadId}/turns`,{text:'delegate-hot',attachments:[]})).status,200);
     assert.equal(turnInstructions.at(-1),'<!-- viewer-mode:commander -->\n# Hot Reloaded Commander\n明确全面的验收标准 v2');
     assert.deepEqual((await (await request(`/threads/${threadId}/open`,{})).json()).thread.settings,commander);
+    for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
+    const judge={...commander,mode:'judge'};
+    assert.equal((await request(`/threads/${threadId}/turns`,{text:'judge',attachments:[],settings:judge})).status,200);
+    assert.match(String(turnInstructions.at(-1)),/^<!-- viewer-mode:judge -->\n[\s\S]*评委（Judge）[\s\S]*workspace="branch"/);
+    assert.deepEqual((await (await request(`/threads/${threadId}/open`,{})).json()).thread.settings,judge);
+    for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
+    const modesDir=path.join(dir,'data','modes');
+    await mkdir(modesDir);
+    await writeFile(path.join(modesDir,'judge.md'),'# Hot Reloaded Judge\n');
+    assert.equal((await request(`/threads/${threadId}/turns`,{text:'judge-hot',attachments:[]})).status,200);
+    assert.equal(turnInstructions.at(-1),'<!-- viewer-mode:judge -->\n# Hot Reloaded Judge');
+    for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
+    const criticPrompt='# Collaboration Mode: Red Team\nAlways challenge assumptions.';
+    await writeFile(path.join(modesDir,'critic.md'),criticPrompt+'\n');
+    const updatedCatalog=await (await request('/controls?threadId='+threadId)).json();
+    assert.deepEqual(updatedCatalog.modes.find((m:{mode:string})=>m.mode==='critic'),{mode:'critic',name:'Red Team',label:'Red Team',hub:true});
+    for(const mode of ['nonexistent','../escape']){
+      assert.equal((await request(`/threads/${threadId}/turns`,{text:'invalid mode',attachments:[],settings:{...commander,mode}})).status,400);
+    }
+    const critic={...commander,mode:'critic'};
+    assert.equal((await request(`/threads/${threadId}/turns`,{text:'critic',attachments:[],settings:critic})).status,200);
+    assert.equal(turnInstructions.at(-1),'<!-- viewer-mode:critic -->\n'+criticPrompt);
+    assert.deepEqual((await (await request(`/threads/${threadId}/open`,{})).json()).thread.settings,critic);
     for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
     const back={model:'mock-fast',effort:'high',mode:'default'};
     assert.equal((await request(`/threads/${threadId}/turns`,{text:'back',attachments:[],settings:back})).status,200);

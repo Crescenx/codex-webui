@@ -2,7 +2,7 @@
 import { viewerDocument, viewerWindow, viewerRoot } from '../environment.ts';
 
 import { computed, nextTick, ref, watch } from 'vue';
-import { modeLabel } from '../../shared/protocol.ts';
+import { modeLabel, modelSupportsMode } from '../../shared/protocol.ts';
 import type { Skill } from '../../shared/protocol.ts';
 import { settingsForModel } from '../model-choice.ts';
 import {runtimeForModel} from '../../shared/runtime.ts';
@@ -47,11 +47,12 @@ const models = computed(() => {
   return list;
 });
 const model = computed(() => catalog.value?.models.find(m => m.model === desired.value?.model));
+const supportsServiceTier = computed(() => model.value?.supportsServiceTier ?? (runtimeForModel(desired.value?.model) === 'codex'));
 const serviceTiers = computed(() => model.value?.serviceTiers?.filter(tier => tier.id !== 'default') || []);
 const serviceTier = computed(() => desired.value?.serviceTier || 'default');
 const modelError = computed(() => catalog.value?.errors.load || catalog.value?.errors.models || catalog.value?.errors['models:'+runtimeForModel(desired.value?.model)]);
 const restrictedPlan = computed(() => desired.value?.mode==='plan' && model.value?.goalsInPlan===false);
-const modes = computed(() => (catalog.value?.modes || []).filter(m => !model.value?.supportedModes || model.value.supportedModes.includes(m.mode)));
+const modes = computed(() => (catalog.value?.modes || []).filter(m => modelSupportsMode(model.value, m.mode)));
 const unavailable = computed(() => !!draft.value?.switching || loading.value || store.state.hydrating || !catalog.value?.models.length || !catalog.value?.modes.length);
 const sendReason = computed(() => canSend.value ? active.value ? '保留当前执行；模型设置下轮生效' : props.mobile ? '发送消息' : 'Enter 发送 · Shift+Enter 换行' : draft.value?.uncertain ? '提交状态尚未确认，请先核对会话' : draft.value?.readError || (store.state.authExpired ? '登录已过期，请重新打开 Viewer' : store.contextBlocked.value ? '请选择支持实验上下文管理的模型' : store.state.hydrating ? '正在同步会话' : draft.value?.uploading ? '正在上传附件' : draft.value?.uploads.length ? '请重试或移除未完成的附件' : draft.value?.sending ? '正在提交消息' : draft.value?.stopping ? '正在停止任务' : draft.value?.goalSaving ? '正在保存 Goal' : active.value && current.value?.capabilities?.steer===false ? '当前后端不支持执行中追加，请等待完成或先停止' : store.state.restarting || store.state.restartPending ? '正在重启后端' : '等待会话与配置准备完成'));
 function change(field: 'model' | 'effort' | 'mode' | 'serviceTier', event: Event) {
@@ -68,7 +69,7 @@ function change(field: 'model' | 'effort' | 'mode' | 'serviceTier', event: Event
   const settings = { ...desired.value };
   if (field === 'effort') settings.effort = value || null;
   else if (field === 'serviceTier') settings.serviceTier = value;
-  else settings.mode = value === 'plan' ? 'plan' : value === 'commander' ? 'commander' : 'default';
+  else settings.mode = catalog.value?.modes.some(m => m.mode === value) ? value : 'default';
   store.setSettings(settings);
 }
 function upload(event: Event) { const input = event.target as HTMLInputElement; void store.addFiles([...input.files || []]); input.value = ''; }
@@ -103,11 +104,11 @@ function keydown(event: KeyboardEvent) {
       <label>思考 <select id="effort" aria-label="思考强度" :disabled="unavailable" :value="loading ? '' : desired?.effort || ''" :title="desired?.effort || '默认'" @change="change('effort', $event)">
         <option v-if="loading" value="">{{ current ? '正在加载…' : '请先选择项目' }}</option><template v-else><option value="">默认</option><option v-if="desired?.effort && !model?.supportedReasoningEfforts.some(e => e.reasoningEffort === desired?.effort)" :value="desired.effort">{{ desired.effort }}（当前配置）</option><option v-for="e in model?.supportedReasoningEfforts || []" :key="e.reasoningEffort" :value="e.reasoningEffort">{{ e.reasoningEffort }}</option></template>
       </select></label>
-      <label v-if="runtimeForModel(desired?.model) === 'codex'">速度 <select id="service-tier" aria-label="速度" :disabled="unavailable" :value="serviceTier" :title="(serviceTiers.find(tier => tier.id === serviceTier)?.description || '标准速度') + ' · 下一轮消息生效'" @change="change('serviceTier', $event)">
+      <label v-if="supportsServiceTier">速度 <select id="service-tier" aria-label="速度" :disabled="unavailable" :value="serviceTier" :title="(serviceTiers.find(tier => tier.id === serviceTier)?.description || '标准速度') + ' · 下一轮消息生效'" @change="change('serviceTier', $event)">
         <option value="default">标准</option><option v-if="serviceTier !== 'default' && !serviceTiers.some(tier => tier.id === serviceTier)" :value="serviceTier">{{ ['priority', 'fast'].includes(serviceTier) ? 'Fast' : serviceTier }}（当前配置）</option><option v-for="tier in serviceTiers" :key="tier.id" :value="tier.id" :title="tier.description">{{ tier.name }}</option>
       </select></label>
-      <label>模式 <select id="mode" aria-label="模式" :disabled="unavailable" :value="loading ? '' : desired?.mode || 'default'" :title="modeLabel(desired?.mode, true)" @change="change('mode', $event)">
-        <option v-if="loading" value="">{{ current ? '正在加载…' : '请先选择项目' }}</option><option v-else-if="!catalog?.modes.length" value="">暂无可用选项</option><template v-else><option v-for="m in modes" :key="m.mode" :value="m.mode">{{ modeLabel(m.mode, true) }}</option></template>
+      <label>模式 <select id="mode" aria-label="模式" :disabled="unavailable" :value="loading ? '' : desired?.mode || 'default'" :title="modeLabel(desired?.mode, true, catalog?.modes)" @change="change('mode', $event)">
+        <option v-if="loading" value="">{{ current ? '正在加载…' : '请先选择项目' }}</option><option v-else-if="!catalog?.modes.length" value="">暂无可用选项</option><template v-else><option v-for="m in modes" :key="m.mode" :value="m.mode">{{ modeLabel(m.mode, true, catalog?.modes) }}</option></template>
       </select></label>
       <PermissionSelect v-if="current && !loading && viewerRoot()===viewerDocument().body" :key="current.hybrid?.activeSessionId || current.id" />
       <button v-if="!mobile && current?.capabilities?.skills!==false" id="skills-button" type="button" class="quiet" :disabled="loading" :title="catalog?.errors.skills || '选择与管理 Skills'" @click="emit('skills')">Skills</button>

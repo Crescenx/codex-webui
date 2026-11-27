@@ -39,8 +39,28 @@ export async function bytes(req: IncomingMessage, max: number) {
 }
 export function imageMime(data: Buffer): string | undefined {
   if (data.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return 'image/png';
+  if (['GIF87a', 'GIF89a'].includes(data.toString('latin1', 0, 6))) return 'image/gif';
   if (data[0] === 255 && data[1] === 216 && data[2] === 255) return 'image/jpeg';
   if (data.subarray(0, 4).toString() === 'RIFF' && data.subarray(8,12).toString() === 'WEBP') return 'image/webp';
+}
+const mediaSignatureBytes = 1024;
+export function mediaMime(data: Buffer, filename = ''): string | undefined {
+  const image = imageMime(data);
+  if (image) return image;
+  if (data.subarray(0, mediaSignatureBytes).includes('%PDF-')) return 'application/pdf';
+  const signature = data.toString('latin1', 0, 4);
+  if (signature === 'RIFF' && data.toString('latin1', 8, 12) === 'WAVE') return 'audio/wav';
+  if (signature === 'OggS') return 'audio/ogg';
+  if (signature === 'fLaC') return 'audio/flac';
+
+  const ext = path.extname(filename).toLowerCase();
+  const frame = data.length >= 4 && data[0] === 0xff && (data[1] & 0xe0) === 0xe0 &&
+    (data[1] & 0x18) !== 0x08 && (data[1] & 0x06) !== 0 && (data[2] & 0xf0) !== 0xf0 &&
+    (data[2] & 0x0c) !== 0x0c;
+  if (signature.startsWith('ID3') || (ext === '.mp3' && frame)) return 'audio/mpeg';
+  if (data.toString('latin1', 4, 8) === 'ftyp' &&
+      (ext === '.m4a' || (ext === '.mp4' && data.toString('latin1', 8, 12) === 'M4A '))) return 'audio/mp4';
+  if (signature === '\x1a\x45\xdf\xa3' && ['.webm', '.weba'].includes(ext)) return 'audio/webm';
 }
 export type Attachment = { id: string; name: string; size: number; mime: string; digest?:string; path: string; created: number };
 export class Uploads {
@@ -71,7 +91,7 @@ export class Uploads {
     try {
       const f = await open(file, 'wx', 0o600); owned = true;
       const hash=createHash('sha256');
-      const prefix = Buffer.alloc(12); let prefixSize = 0, size = 0;
+      const prefix = Buffer.alloc(mediaSignatureBytes); let prefixSize = 0, size = 0;
       try {
         for await (const part of req) {
           const chunk = Buffer.isBuffer(part) ? part : Buffer.from(part);
@@ -83,7 +103,7 @@ export class Uploads {
         }
         await f.sync();
       } finally { await f.close(); }
-      const a: Attachment = { id, name, mime: imageMime(prefix.subarray(0, prefixSize)) || 'application/octet-stream', size, path: file, created: Date.now() };
+      const a: Attachment = { id, name, mime: mediaMime(prefix.subarray(0, prefixSize), name) || 'application/octet-stream', size, path: file, created: Date.now() };
       {
         a.digest=hash.digest('hex');
         const blob=this.blobPath(a.digest);
@@ -137,7 +157,7 @@ export class Uploads {
     }finally{await file.close();}
   }
   async pdfPage(a:Attachment,page:number){
-    if(!Number.isSafeInteger(page)||page<1||!a.name.toLowerCase().endsWith('.pdf'))throw new HttpError(400,'需要 PDF 附件和有效页码');
+    if(!Number.isSafeInteger(page)||page<1||(a.mime!=='application/pdf'&&!a.name.toLowerCase().endsWith('.pdf')))throw new HttpError(400,'需要 PDF 附件和有效页码');
     const proc=spawn('pdftotext',['-f',String(page),'-l',String(page),'-enc','UTF-8',a.path,'-'],{stdio:['ignore','pipe','pipe']});
     const output:Buffer[]=[];proc.stdout.on('data',b=>output.push(b));proc.stderr.resume();
     await new Promise<void>((resolve,reject)=>{proc.once('error',reject);proc.once('close',code=>code===0?resolve():reject(new HttpError(400,'无法提取该页 PDF 文本')));});

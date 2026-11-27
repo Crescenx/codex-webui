@@ -6,3 +6,8 @@
 # UI
 
 桌面界面仅面向宽屏。手机端使用独立、简洁的界面，优先支持 Android Chrome；复用现有后端与多设备互通，不将桌面布局直接压缩为手机版。
+
+# 运行时发布与防失步约定
+
+- 修改 `web/` 或 `shared/` 后必须运行 `npm run build` 更新 `dist/`。
+- 涉及 `antigravity-acp-exoskeleton`（`antigravity-app-server` 或 `peer-bridge`）联动修改时，禁止单独手工拷贝文件；必须通过 `node /home/andantex/projects/antigravity-acp-exoskeleton/scripts/deploy-viewer-runtime.mjs` 原子同步双端产物并跑通已安装组合冒烟测试后再提示重启 `codex-viewer`。

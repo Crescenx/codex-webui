@@ -42,3 +42,30 @@ test('legacy Google conversation displays history and a read-only notice',async(
   await page.screenshot({path:'test-results/app-core-legacy.png',fullPage:true});
  }finally{await app.stop();await rm(dir,{recursive:true,force:true});}
 });
+
+test('network selectors persist defaults and thread overrides, disable under bypass, and roll back errors',async({page})=>{
+ const dir=await mkdtemp('/tmp/viewer-network-ui-');
+ const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+ const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
+ try{
+  await page.goto(app.launchUrl);await page.getByText('更多操作',{exact:true}).click();
+  const defaults=page.getByRole('combobox',{name:'默认沙盒联网',exact:true});
+  await expect(defaults).toHaveValue('on');await defaults.selectOption('off');await expect(defaults).toBeEnabled();
+  await page.reload();await page.getByText('更多操作',{exact:true}).click();await expect(defaults).toHaveValue('off');
+  await page.route('**/permissions/default',async route=>{if(route.request().method()==='PUT')await route.fulfill({status:400,json:{error:'默认联网保存失败'}});else await route.continue();});
+  await defaults.selectOption('on');await expect(defaults).toHaveValue('off');await expect(page.getByRole('alert').filter({hasText:'默认联网保存失败'})).toBeVisible();await page.unroute('**/permissions/default');
+  await page.getByText('更多操作',{exact:true}).click();
+  const {thread}=await(await page.request.post(app.origin+'/api/threads',{headers:{origin:app.origin},data:{cwd:dir,model:'mock'}})).json();
+  await page.goto(app.origin+'/#'+thread.id);
+  const network=page.getByRole('combobox',{name:'沙盒联网',exact:true}),approval=page.getByRole('combobox',{name:'审批方式'});
+  await expect(network).toBeEnabled();await expect(network).toHaveValue('');await expect(network.locator('option').first()).toHaveText('跟随默认 · 禁止');
+  expect(await network.evaluate(el=>el.closest('label')?.previousElementSibling?.querySelector('select')?.id)).toBe('approval-mode');
+  await network.selectOption('on');await expect(network).toBeEnabled();await page.reload();await expect(network).toHaveValue('on');
+  await approval.selectOption('bypass');await expect(network).toBeDisabled();await expect(network).toHaveAttribute('title','Bypass 已完全放行');
+  await approval.selectOption('manual');await expect(network).toBeEnabled();await expect(network).toHaveValue('on');
+  await page.route('**/permissions',async route=>{if(route.request().method()==='PUT')await route.fulfill({status:409,json:{error:'联网设置保存失败'}});else await route.continue();});
+  await network.selectOption('off');await expect(network).toHaveValue('on');await expect(page.getByRole('alert').filter({hasText:'联网设置保存失败'})).toBeVisible();await page.unroute('**/permissions');
+  await network.selectOption('');await expect(network).toBeEnabled();
+  await page.locator('#prompt').fill('long-stream');await page.locator('#send').click();await expect(network).toBeDisabled();await page.locator('#stop').click();await expect(network).toBeEnabled();
+ }finally{await app.stop();await rm(dir,{recursive:true,force:true});}
+});

@@ -1,8 +1,12 @@
 import { test, expect } from '@playwright/test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { AppServer } from '../server/adapter.ts';
 import { serve } from '../server/main.ts';
+import type { Obj } from '../shared/protocol.ts';
+
+const peerModule = fileURLToPath(new URL('../../antigravity-acp-exoskeleton/examples/viewer-peers.mjs', import.meta.url));
 
 test('desktop rails show nested agents, live read-only records and watchdogs without moving the parent', async ({ page, context }) => {
   const dir = await mkdtemp('/tmp/agents-browser-'), adapter = new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
@@ -55,6 +59,66 @@ test('desktop rails show nested agents, live read-only records and watchdogs wit
     await page.reload(); await expect(page.locator('#subagents')).toBeHidden(); await expect(page.locator('#watchdog-rail')).toBeHidden();
     await page.getByRole('button', { name: '展开 Subagents', exact: true }).click(); await expect(node('tests')).toBeVisible();
     await node('review').click(); await expect(page.locator('#agent-conversation')).toContainText('已补齐持久化结果');
+    expect(errors).toEqual([]);
+  } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('PeerBridge cross-provider subagent updates badge live, stays out of sidebar, and stops via banner', async ({ page }) => {
+  const dir = await mkdtemp('/tmp/peer-agents-browser-');
+  const codex = new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')], env: { ...process.env, VIEWER_FAKE_MODELS: 'codex-mock' } });
+  class FakeGoogle extends AppServer {
+    responses = new Map<unknown, Obj>();
+    override respond(id: unknown, result: Obj) { this.responses.set(id, result); }
+  }
+  const google = new FakeGoogle({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')], env: { ...process.env, VIEWER_FAKE_MODELS: 'gem-mock' } });
+  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter: codex, antigravity: google, peerModule });
+  const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(app.launchUrl);
+    const post = (url: string, data: object) => page.request.post(app.origin + '/api' + url, { data, headers: { Origin: app.origin } });
+    const { thread } = await (await post('/threads', { cwd: dir, model: 'antigravity/gem-mock' })).json();
+    await post(`/threads/${thread.id}/name`, { name: '跨端指挥主对话' });
+    await page.goto(app.origin + '/#' + thread.id);
+    await expect(page.locator('#agents-toggle')).toContainText('子代理 0');
+
+    // Spawn a Codex subagent under the Antigravity parent while the right panel is collapsed.
+    google.emit('request', {
+      id: 'browser-peer-spawn',
+      method: 'item/tool/call',
+      params: {
+        threadId: thread.id.slice(4),
+        turnId: 'turn-1',
+        callId: 'call-1',
+        namespace: 'collaboration',
+        tool: 'invoke_subagent',
+        arguments: { Subagents: [{ TypeName: 'self', Role: 'codex_worker', Model: 'codex-mock', Prompt: 'hold-tool check module' }] },
+      },
+    });
+    await expect.poll(() => google.responses.has('browser-peer-spawn')).toBe(true);
+
+    // Topbar count updates immediately and running banner appears while parent is idle.
+    await expect(page.locator('#agents-toggle')).toContainText('子代理 1');
+    await expect(page.locator('#running-subagents-banner')).toContainText('仍有 1 个子代理正在后台运行');
+
+    // Refresh sidebar list and confirm the Codex child never leaks into the left sidebar.
+    await expect(page.locator('#sidebar')).toContainText('跨端指挥主对话');
+    await expect(page.locator('#sidebar')).not.toContainText('codex_worker');
+    await expect(page.locator('#sidebar')).not.toContainText('hold-tool check module');
+
+    // Click "查看子代理" in the banner to inspect the child with model metadata, then stop all.
+    await page.locator('#running-subagents-banner').getByRole('button', { name: '查看子代理' }).click();
+    await expect(page.locator('#subagents')).toBeVisible();
+    await expect(page.locator('#subagents .agent-node')).toHaveCount(1);
+    await expect(page.locator('#subagents .agent-node')).toContainText('codex_worker');
+    await expect(page.locator('#subagents .agent-node')).toContainText('Codex · codex-mock');
+    await expect(page.locator('#subagents .agent-node')).toContainText('执行中');
+    await page.locator('#subagents .agent-node').click();
+    await expect(page.locator('#subagents .agent-detail')).toContainText('只读');
+
+    await page.locator('#running-subagents-banner').getByRole('button', { name: '一键全停' }).click();
+    await expect(page.locator('#running-subagents-banner')).toBeHidden();
+    await expect(page.locator('#subagents .agent-node')).not.toContainText('执行中');
     expect(errors).toEqual([]);
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
 });

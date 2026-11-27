@@ -6,7 +6,7 @@ import type { GoalUpdate, Item, NewThreadOptions, PendingRequest, Settings, Skil
 import { createClient } from './api.ts';
 import type { PermissionSettings, Attachment, Catalog, Directories, Preview, Snapshot, Update } from './api.ts';
 import type { Watchdog, WatchdogConfig, WatchdogRun } from '../shared/watchdogs.ts';
-import { agentTree, mergeAgentHistory } from '../shared/agents.ts';
+import { agentParent, agentTree, mergeAgentHistory } from '../shared/agents.ts';
 import type { Obj } from '../shared/protocol.ts';
 import type { ConversationReference, ReferenceData, ReferencePosition } from '../shared/references.ts';
 import { runtimeOf, runtimeName, runtimeForModel } from '../shared/runtime.ts';
@@ -33,15 +33,16 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     drafts: {} as Record<string, Draft>, requests: {} as Record<string, PendingRequest>, replying: {} as Record<string, boolean>,
     read: read<Record<string, number>>('viewer-read', {}), collapsed: read<Record<string, boolean>>('viewer-projects', {}),
     connection: '连接中', restarting: false, restartPending: false, authExpired: false, error: '', toast: '',
-    runtimes: [] as RuntimeState[], permissionSaving: '', permissionRevision:0,
+    runtimes: [] as RuntimeState[], permissionSaving: '', permissionRevision:0, modelPolicyRevision:0,
     listLoading: false, moreLoading: false, listError: '',
     usage: { weekly: null, resetCount: null } as Usage, usageError: '', usageResetPending: false, usageResetKey: read<string>('viewer-usage-reset-key', ''),
     watchdogs: [] as Watchdog[], watchdogError: '', watchdogTimeZone: '', targetTurn: '', targetItem: '',
-    selectedAgentId: '', agentsVisible: false, agentsLoading: false, agentLoading: false, agentsError: '', agentError: '',
+    selectedAgentId: '', agentsVisible: false, agentsLoading: false, agentsStopping: false, agentLoading: false, agentsError: '', agentError: '',
   });
   let alive = true, started = false, connectionGeneration = 0, selectionGeneration = 0;
   let targetId = '', epoch = '', lastSeq = -1;
   let restartEpoch = '', restartTimer: ReturnType<typeof setTimeout> | undefined;
+  let streamOnline = false;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let usageTimer: ReturnType<typeof setInterval> | undefined, usageRevision = 0, googleUsageRevision = 0;
   let agentTimer: ReturnType<typeof setInterval> | undefined;
@@ -99,11 +100,12 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   const current = computed(() => state.entities[state.currentId]);
   const draft = computed(() => state.drafts[state.currentId]);
   const threads = computed(() => state.ids.map(id => state.entities[id]).filter((t): t is Thread => !!t));
-  const approvals = computed(() => Object.values(state.requests).filter(r => r.params.threadId === state.currentId));
+  const approvals = computed(() => Object.values(state.requests).filter(r => (r.params.threadId === state.currentId || r.rootThreadId === state.currentId)));
   const agents = computed(() => {
     const nodes = current.value ? agentTree(current.value, Object.values(state.entities), new Set(Object.values(state.requests).map(r => String(r.params.threadId)))) : [];
     return state.connection === '已连接' ? nodes : nodes.map(a => ({ ...a, state: 'unknown', label: '连接中断 · 待同步' }));
   });
+  const runningSubagents = computed(() => agents.value.filter(a => ['running', 'pendingInit', 'waiting'].includes(a.state)).length);
   const selectedAgent = computed(() => state.entities[state.selectedAgentId]);
   const active = computed(() => current.value?.status?.type === 'active' || !!draft.value?.uncertain);
   const activeTurn = computed(() => current.value?.turns?.findLast(t => t.status === 'inProgress'));
@@ -146,7 +148,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   function status(t: DeepReadonly<Pick<Thread, 'id' | 'status' | 'turns' | 'updatedAt' | 'autoReviewFailure'>>): [string, string] {
     if(t.autoReviewFailure)return ['attention','自动审批待处理'];
-    if (t.status?.activeFlags?.some(f => /waiting/.test(f)) || Object.values(state.requests).some(r => r.params.threadId === t.id)) return ['attention', '等待输入'];
+    if (t.status?.activeFlags?.some(f => /waiting/.test(f)) || Object.values(state.requests).some(r => (r.params.threadId === t.id || r.rootThreadId === t.id))) return ['attention', '等待输入'];
     if (t.status?.type === 'active') return ['running', '进行中'];
     if (t.status?.type === 'systemError' || t.turns?.at(-1)?.status === 'failed') return ['failed', '失败'];
     return (t.updatedAt || 0) > (state.read[t.id] || 0) && t.id !== state.currentId ? ['unread', '未读'] : ['idle', '空闲'];
@@ -182,7 +184,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
           }
           else state.entities[t.id] = t;
         }
-        state.ids = [...new Set([...state.ids, ...result.data.filter(t=>!archived.has(t.id)).map(t => t.id), ...(state.currentId ? [state.currentId] : [])])];
+        state.ids = [...new Set([...state.ids, ...result.data.filter(t=>!archived.has(t.id)&&!agentParent(t)).map(t => t.id), ...(state.currentId ? [state.currentId] : [])])];
         const failures=Object.entries(result.runtimeErrors||{});
         if(failures.length)state.listError=failures.map(([id,error])=>(id==='antigravity'?'Antigravity':'Codex')+' 列表暂不可用：'+error).join('；')+'。其他后端结果已保留，可重试加载。';
         if (!failures.length && more && result.nextCursor && result.nextCursor === state.cursor) throw new Error('历史分页未前进，请刷新后重试');
@@ -254,7 +256,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
         const live = state.entities[id];
         state.entities[id] = live ? mergeAgentHistory(result.thread, live, revision !== state.revisions[id]) : result.thread;
         if (revision === state.revisions[id]) {
-          for (const [key,r] of Object.entries(state.requests)) if(r.params.threadId===id) delete state.requests[key];
+          for (const [key,r] of Object.entries(state.requests)) if(r.params.threadId===id||r.rootThreadId===id) delete state.requests[key];
           for (const r of result.requests) state.requests[r.id]=r;
         }
         snapshots.set(id, result.seq);
@@ -275,6 +277,19 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (visible) { void loadSubagents(); void loadAgent(); }
     else { reads.get('agents')?.abort(); reads.get('agent')?.abort(); refreshes.delete('agents:' + state.currentId); refreshes.delete('agent:' + state.selectedAgentId); state.agentsLoading = false; state.agentLoading = false; }
   }
+  async function stopSubagents() {
+    const id = state.currentId;
+    if (!alive || !id || state.agentsStopping || state.restarting || state.connection !== '已连接') return;
+    state.agentsStopping = true;
+    try {
+      const result = await client.request<{ ok?: boolean; stopped?: number }>(`/threads/${encodeURIComponent(id)}/subagents/stop`, {});
+      if (!alive || state.currentId !== id) return;
+      await loadSubagents(true);
+      if (state.selectedAgentId) void loadAgent();
+      toast(result.stopped ? `已停止 ${result.stopped} 个子代理` : '已停止全部子代理');
+    } catch (e) { report(e, id); }
+    finally { if (alive) state.agentsStopping = false; }
+  }
   function refreshAgents() {
     if (!state.agentsVisible || state.restarting || state.connection !== '已连接' || (typeof document !== 'undefined' && viewerDocument().hidden)) return;
     if (current.value?.status?.type === 'active' || selectedAgent.value?.turns?.at(-1)?.status === 'inProgress' || agents.value.some(a => ['running', 'pendingInit', 'waiting'].includes(a.state))) {
@@ -282,7 +297,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       if (selectedAgent.value?.status?.type === 'active' || selectedAgent.value?.turns?.at(-1)?.status === 'inProgress') void loadAgent();
     }
   }
-  function refreshUsage() { if (typeof document === 'undefined' || !viewerDocument().hidden) void loadUsage(); }
+  function refreshUsage() {
+    if (options.remote && state.connection !== '已连接') return;
+    if (typeof document === 'undefined' || !viewerDocument().hidden) void loadUsage();
+  }
   async function loadWatchdogs(changed = false) {
     if (!alive) return;
     return refresh('watchdogs', async () => {
@@ -356,10 +374,11 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       return;
     }
     if(n.method==='viewer/permissionsChanged'||n.method==='viewer/defaultPermissionsChanged'){state.permissionRevision++;return;}
+    if(n.method==='viewer/defaultModelPolicyChanged'){state.modelPolicyRevision++;return;}
     if(n.method==='viewer/autoReviewFailure'&&id&&state.entities[id]){state.entities[id].autoReviewFailure=n.params.failure as Thread['autoReviewFailure'];if(state.entities[id].autoReviewFailure)notify('自动审批失败，请选择审批方式','auto-review:'+id+state.entities[id].autoReviewFailure!.id);state.revisions[id]=(state.revisions[id]||0)+1;return;}
     if (n.method === 'viewer/request') {
       const r = n.params as unknown as PendingRequest; state.requests[r.id] = r;
-      notify('Codex 需要你的输入', r.id); return;
+      notify(r.subagent?`子代理 ${r.subagent.role||r.subagent.threadId} 请求授权`:'Codex 需要你的输入', r.id); return;
     }
     if (n.method === 'viewer/requestResolved') { delete state.requests[String(n.params.id)]; return; }
     if (n.method === 'viewer/nameError') { if(!id||id===state.currentId)toast(String(n.params.message)); return; }
@@ -403,7 +422,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       resetRuntimeDraft(id,result.thread);
       state.entities[id] = result.thread; if (!state.ids.includes(id)) state.ids.push(id);
       state.revisions[id] = (state.revisions[id] || 0) + 1;
-      for (const [key, r] of Object.entries(state.requests)) if (r.params.threadId === id) delete state.requests[key];
+      for (const [key, r] of Object.entries(state.requests)) if (r.params.threadId === id || r.rootThreadId === id) delete state.requests[key];
       for (const r of result.requests) state.requests[r.id] = r;
       snapshots.set(id, result.seq);
       const d = draftFor(id); d.uncertain = !!result.uncertain || !!result.thread.executionUncertain; d.readError = '';
@@ -442,6 +461,12 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (alive) await loadThreads(false, fresh);
     if (alive) { void loadSubagents(fresh); if (state.agentsVisible) void loadAgent(); }
   }
+  function reconnect() {
+    if (!alive || state.authExpired || state.restarting) return;
+    if (state.connection === '已连接' || !client.reconnect) { void resync(); return; }
+    state.connection = '连接中';
+    client.reconnect();
+  }
   function invalidate() {
     ++connectionGeneration; ++selectionGeneration;
     for (const controller of reads.values()) controller.abort(); reads.clear();
@@ -462,13 +487,9 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (nextEpoch) epoch = nextEpoch;
     if (n.seq !== undefined) { if (n.seq <= lastSeq) return; lastSeq = n.seq; }
     if(Array.isArray(n.params.runtimes))state.runtimes=n.params.runtimes as RuntimeState[];
-    if(n.method==='viewer/runtimeState') {
-      const runtime=n.params.runtime as RuntimeState;
-      state.runtimes=[...state.runtimes.filter(r=>r.id!==runtime.id),runtime];return;
-    }
     if(n.method==='viewer/offline' && n.params.runtimeId) {
       for(const t of Object.values(state.entities))if(runtimeOf(t)===n.params.runtimeId){t.status={type:'systemError'};state.revisions[t.id]=(state.revisions[t.id]||0)+1;}
-      for(const [id,r] of Object.entries(state.requests))if(runtimeOf(state.entities[String(r.params.threadId)] || {})===n.params.runtimeId)delete state.requests[id];
+      for(const [id,r] of Object.entries(state.requests))if((r.subagent?.runtimeId||runtimeOf(state.entities[String(r.params.threadId)] || {}))===n.params.runtimeId)delete state.requests[id];
       return;
     }
     if (n.method === 'viewer/restarting') { beginRestart(); return; }
@@ -496,6 +517,13 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (n.method === 'viewer/usageChanged') { void loadUsage(true); return; }
     if (n.method === 'viewer/watchdogsChanged') {void loadWatchdogs(true);return;}
     if (n.method === 'viewer/referencesChanged' && typeof n.params.threadId==='string') {void loadReferences(n.params.threadId);return;}
+    if (n.method === 'viewer/subagentsChanged') {
+      if (!n.params.threadId || n.params.threadId === state.currentId) {
+        void loadSubagents(true);
+        if (state.agentsVisible && state.selectedAgentId) void loadAgent();
+      }
+      return;
+    }
     if (n.method === 'account/rateLimits/updated') {
       const usage = usageFrom(n.params);
       if (usage.weekly) { state.usage.weekly = usage.weekly; delete state.usage.errors?.codex; ++usageRevision; }
@@ -516,14 +544,14 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     }
     if (n.method === 'serverRequest/resolved') { void resync(); return; }
     let id = typeof n.params.threadId === 'string' ? n.params.threadId : undefined;
-    if (n.method === 'viewer/request') { const r = n.params as unknown as PendingRequest; id = String(r.params.threadId); }
-    if (n.method === 'viewer/requestResolved') id = state.requests[String(n.params.id)]?.params.threadId as string | undefined;
+    if (n.method === 'viewer/request') { const r = n.params as unknown as PendingRequest; id = String(r.rootThreadId || r.params.threadId); }
+    if (n.method === 'viewer/requestResolved') {const req=state.requests[String(n.params.id)];id=(req?.rootThreadId||req?.params.threadId||(typeof n.params.threadId==='string'?n.params.threadId:undefined)) as string|undefined;}
     if (id && syncing.has(id)) { syncing.get(id)!.push(n); return; }
     // A resolved request may first appear in a snapshot which is still in flight.
     if (!id && n.method === 'viewer/requestResolved') for (const queue of syncing.values()) queue.push(n);
     apply(n, id);
     const item = n.params.item as Item | undefined;
-    if (item && ['collabAgentToolCall', 'subAgentActivity'].includes(item.type)) void loadSubagents(true);
+    if (item && (['collabAgentToolCall', 'subAgentActivity'].includes(item.type) || item.type === 'dynamicToolCall' && ['invoke_subagent', 'spawn_agent', 'run_agent', 'run_workflow', 'manage_subagents', 'close_agent'].includes(String(item.tool || '')))) void loadSubagents(true);
   }
   function setText(text: string) { if (!alive || !state.currentId) return; draftFor(state.currentId).text = text; try { storage.setItem('viewer-draft:' + state.currentId, text); } catch {} }
   function setAnswer(itemId: string, index: number, text: string) {
@@ -710,12 +738,14 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   async function reply(id: string, decision: string, answers: Record<string, unknown>) {
     const request = state.requests[id], generation = connectionGeneration;
-    if (!alive || !request || state.replying[id] || draftFor(String(request.params.threadId)).uncertain) return;
+    if(!request)return;
+    const ownerId=String(request.rootThreadId||request.params.threadId);
+    if (!alive || state.replying[id] || draftFor(ownerId).uncertain) return;
     state.replying[id] = true;
     try { await client.request('/requests/' + encodeURIComponent(id), { decision, answers }); if (alive && generation === connectionGeneration) delete state.requests[id]; }
     catch (e) {
       if (generation === connectionGeneration) {
-        const threadId = String(request.params.threadId);
+        const threadId = ownerId;
         report(e, threadId);
         if (uncertainOutcome(e)) {
           delete state.requests[id]; draftFor(threadId).uncertain = true;
@@ -741,16 +771,17 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       const result = await client.request<{ epoch?: string }>('/restart', {});
       if (!alive) return;
       if (!result.epoch) { finishRestart('当前 Viewer 尚未加载完整重启功能，请先重启 Viewer 服务'); return; }
-      if (result.epoch === epoch) beginRestart();
+      if (result.epoch === epoch || (options.remote && !epoch)) beginRestart(result.epoch);
     } catch (e) { if (alive && !restartEpoch) finishRestart(message(e)); }
   }
-  function beginRestart() {
+  function beginRestart(previousEpoch = epoch) {
     if (restartEpoch) return;
-    restartEpoch = epoch; state.restarting = true; state.restartPending = true; state.connection = '整个后端正在重启…';
+    restartEpoch = previousEpoch; state.restarting = true; state.restartPending = true; state.connection = '整个后端正在重启…';
     restartTimer = setTimeout(() => finishRestart('重启后未能在 60 秒内重新连接，草稿仍保留；请检查服务后重试'), 60_000);
+    if (options.remote && !streamOnline) client.reconnect?.();
   }
   function finishRestart(error = '') {
-    if (error && restartEpoch) state.connection = '重连未完成 · 请检查服务';
+    if (error && restartEpoch) state.connection = options.remote ? streamOnline ? '已连接' : '已离线' : '重连未完成 · 请检查服务';
     clearTimeout(restartTimer); restartEpoch = ''; state.restarting = false; state.restartPending = false;
     if (error) { report(new Error(error)); return; }
     if (options.reloadOnRestart === false || typeof window === 'undefined') { toast('整个后端已重启并重新连接'); return; }
@@ -813,7 +844,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     started = true;
     targetId = id;
     // The server sends an initial resync; it owns bootstrap and reconnect reads.
-    client.subscribe(receive, online => { state.connection = state.restarting ? '整个后端正在重启…' : online ? '已连接' : '连接断开 · 重连中'; }, report);
+    client.subscribe(receive, online => {
+      streamOnline = online;
+      state.connection = state.restarting ? '整个后端正在重启…' : online ? '已连接' : options.remote ? '已离线' : '连接断开 · 重连中';
+    }, report, () => !!restartEpoch && state.restarting);
     usageTimer = setInterval(refreshUsage, 60_000);
     agentTimer = setInterval(refreshAgents, 2000);
     if (typeof document !== 'undefined') viewerDocument().addEventListener('visibilitychange', refreshUsage);
@@ -844,8 +878,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   return {
     apiUrl: (path: string) => client.url?.(path) || '/api' + path, hostName: options.hostName || '', remote: !!options.remote, stashDrafts,
-    readDefaultPermissions:()=>client.request<{mode:'auto'|'manual'}>('/permissions/default'),
-    saveDefaultPermissions:(mode:'auto'|'manual')=>client.request<{mode:'auto'|'manual'}>('/permissions/default',{mode},undefined,'PUT'),
+    readDefaultPermissions:()=>client.request<{mode:'auto'|'manual';networkAccess:boolean}>('/permissions/default'),
+    saveDefaultPermissions:(patch:'auto'|'manual'|{mode?:'auto'|'manual';networkAccess?:boolean})=>client.request<{mode:'auto'|'manual';networkAccess:boolean}>('/permissions/default',typeof patch==='string'?{mode:patch}:patch,undefined,'PUT'),
+    readDefaultModelPolicy:()=>client.request<{followOfficialDefault:boolean}>('/model/default-policy'),
+    saveDefaultModelPolicy:(followOfficialDefault:boolean)=>client.request<{followOfficialDefault:boolean}>('/model/default-policy',{followOfficialDefault},undefined,'PUT'),
     async resolveAutoReview(id:string,failureId:string,mode:'manual'|'bypass'|'dismiss'){
       if(state.permissionSaving)throw new Error('正在保存审批设置');
       state.permissionSaving=id;
@@ -853,10 +889,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       finally {state.permissionSaving='';}
     },
     readPermissions: (id:string)=>client.request<PermissionSettings>(`/threads/${encodeURIComponent(id)}/permissions`),
-    async savePermissions(id:string,mode:PermissionSettings['mode']) {
+    async savePermissions(id:string,patch:PermissionSettings['mode']|{mode?:PermissionSettings['mode'];networkAccess?:boolean|null}) {
       if(state.permissionSaving)throw new Error('正在保存审批设置');
       state.permissionSaving=id;
-      try {return await client.request<PermissionSettings>(`/threads/${encodeURIComponent(id)}/permissions`,{mode},undefined,'PUT');}
+      try {return await client.request<PermissionSettings>(`/threads/${encodeURIComponent(id)}/permissions`,typeof patch==='string'||patch===null?{mode:patch}:patch,undefined,'PUT');}
       finally {state.permissionSaving='';}
     },
     async recoverExecution(evidence?:string,outcome?:'completed'|'cancelled'|'failed',goalDelivery?:'received'|'missing'){const id=state.currentId;await client.request(`/threads/${encodeURIComponent(id)}/recover`,{acknowledge:true,evidence,outcome,goalDelivery});draftFor(id).referenceSubmission=undefined;save('viewer-reference-submission:'+id,undefined);await openThread(id);},
@@ -868,12 +904,12 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     threads: computed(() => readonly(threads.value)), approvals: computed(() => readonly(approvals.value)), active, canSend, contextBlocked,
     start, dispose, receive, archiveThread, selectThread, loadThreads, loadControls, loadUsage, resetUsage, resync, report, toast, setText, setAnswer, questionResponse, setSettings, selectModel, modelPreset, saveGoal, refreshGoal: () => openThread(state.currentId), toggleSkill, removeAttachment, addFiles, retryUpload, removeUpload, send, dismissQueued, reply, setSkillEnabled, createThread, rename,
     status,
-    agents, selectedAgent: computed(() => selectedAgent.value && readonly(selectedAgent.value)), loadSubagents, loadAgent, selectAgent, setAgentsVisible,
+    agents, runningSubagents, selectedAgent: computed(() => selectedAgent.value && readonly(selectedAgent.value)), loadSubagents, loadAgent, selectAgent, setAgentsVisible, stopSubagents,
     loadWatchdogs, saveWatchdog, controlWatchdog, jumpToRun,
     watchdogRuns: (id:string,offset=0)=>client.request<{data:WatchdogRun[]}>('/watchdogs/'+encodeURIComponent(id)+'/runs?offset='+offset),
     watchdogCatalog: (threadId:string)=>client.request<Catalog>('/controls?threadId='+encodeURIComponent(threadId)),
     toggleProject(root: string) { if (!alive) return; state.collapsed[root] = !state.collapsed[root]; save('viewer-projects', state.collapsed); },
-    interrupt, restartBackend,
+    interrupt, restartBackend, reconnect,
     directories: (path?: string, signal?: AbortSignal) => client.request<Directories>('/directories' + (path ? '?path=' + encodeURIComponent(path) : ''), undefined, signal),
     newThreadOptions: (cwd: string, signal?: AbortSignal, runtimeId: RuntimeId = 'codex') => client.request<NewThreadOptions>('/thread-options?cwd=' + encodeURIComponent(cwd)+(runtimeId==='codex'?'':'&runtimeId='+runtimeId), undefined, signal),
     pickDirectory: (path?: string, signal?: AbortSignal) => client.request<{ path: string | null }>('/directories/pick', { path }, signal),

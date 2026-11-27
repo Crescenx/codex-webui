@@ -1,4 +1,3 @@
-import { createInterface } from 'node:readline';
 import { createReadStream } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -10,30 +9,31 @@ import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AppServer } from './adapter.ts';
+import { AppServer, readJsonLines } from './adapter.ts';
 import { RuntimeServers } from './runtimes.ts';
 import { existsSync, constants } from 'node:fs';
 import { attachmentPrefix, HybridSessions } from './hybrid.ts';
-import { contextLaunch } from './context-mcp.ts';
+import { contextInstructions, contextLaunch, contextTools } from './context-mcp.ts';
 import { autoReviewFailure } from '../shared/auto-review.ts';
 import type { AutoReviewFailure } from '../shared/auto-review.ts';
 import type { RuntimeId } from '../shared/runtime.ts';
-import { codexCapabilities, runtimeCapabilities, runtimeForModel, runtimeForThread, runtimeOf } from '../shared/runtime.ts';
+import { runtimeCapabilities, runtimeForModel, runtimeForThread, runtimeOf } from '../shared/runtime.ts';
 import { VaultAssistant } from './vault.ts';
 import { agentParent, mergeAgentHistory } from '../shared/agents.ts';
 import { generateTitle } from './title.ts';
-import { object, string, threadFrom, reduceNotice, windowsEvidence, shortTitle, messageReceived, mergeThreadMetadata, usageFrom, goalFrom, modeFromCollaboration } from '../shared/protocol.ts';
-import { readCommanderInstructions } from './commander.ts';
-import type { Obj, Notice, Thread, Turn, PendingRequest, Model, Skill, Settings } from '../shared/protocol.ts';
+import { object, string, threadFrom, reduceNotice, windowsEvidence, shortTitle, messageReceived, mergeThreadMetadata, usageFrom, goalFrom, modeFromCollaboration, isHubMode, isValidMode, modelSupportsMode } from '../shared/protocol.ts';
+import { listHubModes, readHubModeInstructions } from './modes.ts';
+import type { Obj, Notice, Thread, Turn, PendingRequest, Model, ModeOption, Skill, Settings } from '../shared/protocol.ts';
 import { HttpError, secret, equal, inside, directory, bytes, Uploads } from './security.ts';
 import { loadPublicOrigin, normalizePublicOrigin } from './public-origin.ts';
 import { projectRoot, localFile, previewFile, imageFile, openDefault, directoryPath, pickDirectory } from './files.ts';
 import { approvalChoices } from '../shared/approvals.ts';
 import { contextKey, contextModels, contextReason, readContextChoice, saveContextChoice } from './context.ts';
 import { Watchdogs, watchdogConfig, watchdogInput, watchdogTimeZone } from './watchdogs.ts';
-import { watchdogLaunch } from './watchdog-mcp.ts';
+import { watchdogInstructions, watchdogLaunch, watchdogTools } from './watchdog-mcp.ts';
 import { References, referenceIds } from './references.ts';
 import { referencesLaunch, referenceTools } from './references-mcp.ts';
+import { authorizeMcp, handleMcpHttp } from './viewer-mcp.ts';
 import { Hosts, hostRoute, loadHosts } from './hosts.ts';
 import { FileTransfers } from './file-transfer.ts';
 import type { TransferLauncher } from './file-transfer.ts';
@@ -42,7 +42,8 @@ import type { HostTransport } from './hosts.ts';
 import { loadWorkstationEnvironment } from './proxy-ready.ts';
 import { snapshotLimit } from '../shared/references.ts';
 import { elicitationResponse } from './approvals.ts';
-import { permissionMode, readPermissionMode, savePermissionMode, permissionPolicy, readDefaultPermissionMode, saveDefaultPermissionMode, effectivePermissionMode } from './permissions.ts';
+import { permissionMode, savePermissionMode, permissionPolicy, effectivePermissionMode, networkAccessMode, readThreadPermissions, saveThreadPermissions, readDefaultPermissions, saveDefaultPermissions, effectivePermissions } from './permissions.ts';
+import { readDefaultModelPolicy, saveDefaultModelPolicy } from './model-policy.ts';
 import type { Watchdog, WatchdogConfig, WatchdogReport, WatchdogRun } from '../shared/watchdogs.ts';
 
 type RestartState = { runtimeDir: string; expires: number; token: string; sessions: [string, number][]; port: number };
@@ -68,19 +69,43 @@ async function restoreRestartState(runtimeDir: string, port: number): Promise<Re
   } finally { await handle.close(); if (privateFile) await unlink(file); }
 }
 
+type PersistedAuth = { token: string; sessions: [string, number][] };
+
+async function loadPersistedAuth(dataDir: string): Promise<PersistedAuth | undefined> {
+  const file = path.join(dataDir, 'auth-state.json');
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => undefined);
+  if (!handle) return;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || (info.mode & 0o077) || (process.getuid && info.uid !== process.getuid())) return;
+    const saved = JSON.parse(await handle.readFile('utf8'));
+    if (typeof saved?.token !== 'string' || !/^[\w-]{43}$/.test(saved.token) || !Array.isArray(saved.sessions)) return;
+    const now = Date.now();
+    const sessions = saved.sessions.filter((entry: unknown): entry is [string, number] =>
+      Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && /^[\w-]{43}$/.test(entry[0]) &&
+      Number.isFinite(entry[1]) && entry[1] > now);
+    return { token: saved.token, sessions };
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function restartDirectory(runtimeDir: string) {
   const canonical = await realpath(runtimeDir), info = await stat(canonical);
   if (!info.isDirectory() || (info.mode & 0o077) || process.getuid && info.uid !== process.getuid()) throw Error('Invalid restart runtime directory');
   return canonical;
 }
 
-export async function serve(options: { roots: string[]; dataDir: string; runtimeDir: string; port: number; publicOrigin?: string; adapter?: AppServer; antigravity?: AppServer | false; codexHome?:string; staticDir?: string; opener?:typeof openDefault; picker?: typeof pickDirectory; restart?: (state: string) => Promise<void>; hostTransport?: HostTransport; fileTransferLauncher?: TransferLauncher }) {
+export async function serve(options: { roots: string[]; dataDir: string; runtimeDir: string; port: number; publicOrigin?: string; adapter?: AppServer; antigravity?: AppServer | false; peerModule?: string; codexHome?:string; staticDir?: string; opener?:typeof openDefault; picker?: typeof pickDirectory; restart?: (state: string) => Promise<void>; hostTransport?: HostTransport; fileTransferLauncher?: TransferLauncher }) {
   const publicOrigin = options.publicOrigin === undefined ? undefined : normalizePublicOrigin(options.publicOrigin);
   const restored = await restoreRestartState(options.runtimeDir, options.port);
   const roots = await Promise.all(options.roots.map(p => realpath(p)));
   if (!roots.length) throw new Error('At least one --root is required');
   await mkdir(options.runtimeDir, { recursive: true, mode: 0o700 }); await chmod(options.runtimeDir, 0o700);
   const privateRuntime = await realpath(options.runtimeDir);
+  await mkdir(options.dataDir, { recursive: true, mode: 0o700 });
   const hostConfig = await loadHosts(options.dataDir);
   const hosts = new Hosts(hostConfig, options.hostTransport);
   const transfers = new FileTransfers({ dataDir: options.dataDir, sourceHostId: hostConfig.id, peers: hostConfig.peers, launch: options.fileTransferLauncher });
@@ -99,12 +124,12 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   const agyBinary=process.env.VIEWER_AGY_BINARY || ['release/antigravity-app-server','debug/antigravity-app-server','debug/antigravity-harness'].map(p=>fileURLToPath(new URL('../../antigravity-acp-exoskeleton/target/'+p,import.meta.url))).find(existsSync);
   const agyHome=path.join(options.dataDir,'antigravity-app-server');
   const corePath=(version:string)=>path.join(os.homedir(),'.local/opt/antigravity-app',version,'language_server');
-  const agyCore=process.env.AGY_APP_CORE_BINARY || [corePath('2.33.0'),corePath('2.24.0')].find(existsSync) || corePath('2.33.0');
+  const agyCore=process.env.AGY_APP_CORE_BINARY || corePath('2.33.0');
   const google=options.antigravity || (options.antigravity!==false&&!options.adapter&&agyBinary?new AppServer({command:agyBinary,args:[],cwd:roots[0],env:{...process.env,AGY_VIEWER_IMAGE_ROOT:uploads.root,AGY_APP_SERVER_HOME:agyHome,AGY_APP_CORE_BINARY:agyCore,AGY_APP_AUTH_HOME:process.env.AGY_APP_AUTH_HOME||path.join(agyHome,'app-auth')}}):undefined);
   const adapter = new RuntimeServers(options.adapter || new AppServer({ cwd: roots[0] }),google);
   const installedPeers=path.join(os.homedir(),'.local','libexec','peer-bridge','viewer-peers.mjs');
-  const peerModule=process.env.VIEWER_PEER_MODULE || (existsSync(installedPeers)?installedPeers:fileURLToPath(new URL('../../antigravity-acp-exoskeleton/examples/viewer-peers.mjs',import.meta.url)));
-  if(google && !options.adapter && (process.env.VIEWER_PEER_MODULE || existsSync(peerModule))) await adapter.enablePeers(peerModule,options.dataDir);
+  const peerModule=options.peerModule || process.env.VIEWER_PEER_MODULE || (existsSync(installedPeers)?installedPeers:fileURLToPath(new URL('../../antigravity-acp-exoskeleton/examples/viewer-peers.mjs',import.meta.url)));
+  if(google && (options.peerModule || !options.adapter && (process.env.VIEWER_PEER_MODULE || existsSync(peerModule)))) await adapter.enablePeers(peerModule,options.dataDir);
   let resettingUsage = false;
   const codexHome = options.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const vaults = new VaultAssistant(options.dataDir);
@@ -128,15 +153,45 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   let seq = 0; const epoch = randomUUID();
   const ring: { id: string; data: string }[] = []; let ringBytes = 0;
   let origin = '', cookieName = ''; let online = false; let stopped = false; let reconnect: NodeJS.Timeout | undefined;
-  let restarting = false, activeRequests = 0;
-  const token = restored?.token || secret(); const sessions = new Map<string, number>(restored?.sessions);
+  let restarting = false;
+  const activeRequests = new Map<IncomingMessage, string>();
+  const persisted = restored ? undefined : await loadPersistedAuth(options.dataDir).catch(() => undefined);
+  const token = restored?.token || persisted?.token || secret();
+  const sessions = new Map<string, number>(restored?.sessions || persisted?.sessions);
+  const sessionPersistedAt = new Map<string, number>([...sessions.keys()].map(id => [id, Date.now()]));
+  const authFile = path.join(options.dataDir, 'auth-state.json');
+  let authSave = Promise.resolve();
+  function pruneSessions() {
+    const now = Date.now();
+    for (const [id, expires] of sessions) {
+      if (expires > now) continue;
+      sessions.delete(id);
+      sessionPersistedAt.delete(id);
+    }
+  }
+  function persistAuth() {
+    const save = authSave.then(async () => {
+      pruneSessions();
+      const temporary = path.join(options.dataDir, '.auth-state-' + randomUUID() + '.tmp');
+      try {
+        await writeFile(temporary, JSON.stringify({ token, sessions: [...sessions] }), { flag: 'wx', mode: 0o600 });
+        await rename(temporary, authFile);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await unlink(temporary).catch(() => {});
+        throw error;
+      }
+    });
+    authSave = save.catch(() => {});
+    return save;
+  }
+  if (!persisted || restored) await persistAuth().catch(error => console.warn('Failed to save Viewer authentication state', error));
   const peerToken = secret();
   const watchdogToken = secret();
   const referenceToken = secret();
   const contextToken = secret();
   const references = new References(path.join(options.dataDir, 'references.sqlite'));
   const referenceReady = new Set<string>();
-  let controlSettings: { expires: number; promise: Promise<{ models: Model[]; modes: { mode: string; name: string }[]; errors: Record<string,string> }> } | undefined;
+  let controlSettings: { expires: number; promise: Promise<{ models: Model[]; modes: ModeOption[]; errors: Record<string,string> }> } | undefined;
   const watchdogs = new Watchdogs(path.join(options.dataDir, 'watchdogs.sqlite'), () => publish('viewer/watchdogsChanged'));
   const finishing = new Map<string, Promise<void>>();
   function goalHistoryItem(text:string,receipt:string){
@@ -154,16 +209,16 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     if(typeof file!=='string')return false;
     const actual=await realpath(file),sessions=await realpath(path.join(codexHome,'sessions'));
     if(!inside(sessions,actual)||!path.basename(actual).endsWith('-'+id+'.jsonl'))return false;
-    const stream=createReadStream(actual,{encoding:'utf8'}),lines=createInterface({input:stream,crlfDelay:Infinity});
+    const stream=createReadStream(actual);
     try{
-      for await(const line of lines){
+      for await(const line of readJsonLines(stream)){
         if(!line.includes(receipt))continue;
         const row=JSON.parse(line);
         if(row.type==='response_item'&&row.payload?.type==='message'&&row.payload.role==='developer'
           &&row.payload.content?.some((part:Obj)=>part.type==='input_text'&&part.text===item.content[0].text))return true;
       }
       return false;
-    }finally{lines.close();stream.destroy();}
+    }finally{stream.destroy();}
   }
   const hybrid:HybridSessions = new HybridSessions(path.join(options.dataDir,'hybrid.sqlite'),{
     load:async(id,open)=>{
@@ -184,7 +239,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   let ticking = false, recovering = true;
   const watchdogTimer = setInterval(() => { void tickWatchdogs(); }, 1000).unref();
   const cleanupTimer = setInterval(() => {
-    for (const [id, expires] of sessions) if (expires <= Date.now()) sessions.delete(id);
+    pruneSessions();
     void uploads.cleanup().catch(() => {});
   }, 3600_000).unref();
   const frame = (id: string, data: string) => `id: ${id}\nevent: update\ndata: ${data}\n\n`;
@@ -217,12 +272,33 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     const event = frame(id, data);
     for (const client of clients) writeEvent(client,event);
   }
-  const publicRequest = (p: PendingRequest & { rpcId: unknown }): PendingRequest => ({ id: p.id, method: p.method, params: p.params, windows: p.windows, windowsEvidence:p.windowsEvidence });
-  function requestsFor(id: string) { return ([...pending.values()].filter(p => p.params.threadId === id).map(publicRequest)).map(r=>({...r,params:hybrid.event({method:r.method,params:r.params})?.params||r.params})); }
+  const publicRequest = (p: PendingRequest & { rpcId: unknown }): PendingRequest => ({ id: p.id, method: p.method, params: p.params, windows: p.windows, windowsEvidence:p.windowsEvidence, ...(p.rootThreadId?{rootThreadId:hybrid.logical(p.rootThreadId),subagent:p.subagent}:{}) });
+  function requestsFor(id: string) { return ([...pending.values()].filter(p => p.params.threadId === id || p.rootThreadId === id).map(publicRequest)).map(r=>({...r,params:hybrid.event({method:r.method,params:r.params})?.params||r.params})); }
   function browserThread(t:Thread,history=true):Thread {if(!history)t={...t,turns:undefined};hybrid.observe(t);const view=hybrid.view(t,history);if(history)references.reconcile(view);const run=watchdogs.activeForThread(t.id);return {runtimeId:'codex',nativeSessionId:t.id,...view,autoReviewFailure:reviewFailures.get(t.id)||null,capabilities:{...runtimeCapabilities(runtimeOf(view)),...view.capabilities},...references.data(view.id),...(run?{settings:run.foreground}:{})};}
+  function resolvePending(key:string,p:PendingRequest) {
+    pending.delete(key);
+    publish('viewer/requestResolved',{id:key,threadId:p.rootThreadId?hybrid.logical(p.rootThreadId):p.params.threadId});
+  }
+  function clearSubagentRequests(id:string) {
+    for(const [key,p] of pending)if(p.rootThreadId===id)resolvePending(key,p);
+  }
   const runtimes = () => adapter.states();
   adapter.on('runtimeOnline',runtimeId=>{controlSettings=undefined;publish('viewer/runtimeStatus',{runtimeId,runtimes:runtimes()});});
-  adapter.on('runtimeOffline',(runtimeId:RuntimeId)=>{controlSettings=undefined;hybrid.offline(runtimeId);for(const [id] of threads)if(runtimeForThread(id)===runtimeId){resumedThreads.delete(id);threads.delete(id);referenceReady.delete(id);}for(const [key,p] of pending)if(runtimeForThread(String(p.params.threadId))===runtimeId)pending.delete(key);publish('viewer/runtimeStatus',{runtimeId,runtimes:runtimes()});});
+  function clearRuntimeOperations(runtimeId: RuntimeId) {
+    for (const id of goalRevisions.keys()) if (runtimeForThread(id) === runtimeId) goalRevisions.delete(id);
+    for (const id of busy) if (runtimeForThread(id) === runtimeId) busy.delete(id);
+    for (const id of uncertain) if (runtimeForThread(id) === runtimeId) uncertain.delete(id);
+  }
+  adapter.on('runtimeOffline', (runtimeId: RuntimeId) => {
+    controlSettings = undefined;
+    hybrid.offline(runtimeId);
+    for (const id of threads.keys()) if (runtimeForThread(id) === runtimeId) {
+      resumedThreads.delete(id); threads.delete(id); referenceReady.delete(id);
+    }
+    for (const [key, p] of pending) if (runtimeForThread(String(p.params.threadId)) === runtimeId) resolvePending(key, p);
+    clearRuntimeOperations(runtimeId);
+    publish('viewer/runtimeStatus', { runtimeId, runtimes: runtimes() });
+  });
   adapter.on('online', () => { online = true; clearTimeout(reconnect); if (!restarting) { publish('viewer/online',{runtimeId:'codex',runtimes:runtimes()}); void recoverWatchdogs(); } });
   adapter.on('offline', () => {
     controlSettings = undefined;
@@ -230,10 +306,8 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     hybrid.offline('codex');
     online = false; recovering = true;
     for(const [id] of threads)if(runtimeForThread(id)==='codex'){resumedThreads.delete(id);threads.delete(id);}
-    for(const id of goalRevisions.keys())if(runtimeForThread(id)==='codex')goalRevisions.delete(id);
-    for(const [id,p] of pending)if(runtimeForThread(String(p.params.threadId))==='codex')pending.delete(id);
-    for(const id of busy)if(runtimeForThread(id)==='codex')busy.delete(id);
-    for(const id of uncertain)if(runtimeForThread(id)==='codex')uncertain.delete(id);
+    clearRuntimeOperations('codex');
+    for(const [id,p] of pending)if(runtimeForThread(String(p.params.threadId))==='codex')resolvePending(id,p);
     publish('viewer/offline', { restarting,runtimeId:'codex',runtimes:runtimes() });
     clearTimeout(reconnect);
     if (!stopped && !restarting) reconnect = setTimeout(() => { void adapter.start().catch(() => {}); }, 2000);
@@ -241,9 +315,9 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   adapter.on('notice', (n: Notice) => {
     if(stopped)return;
     if(n.method==='viewer/catalogUpdated'){controlSettings=undefined;publish(n.method,n.params);return;}
-    if(n.method==='skills/changed' || n.method==='account/rateLimits/updated') {publish(n.method,n.params);return;}
+    if(n.method==='skills/changed' || n.method==='account/rateLimits/updated' || n.method==='viewer/subagentsChanged') {publish(n.method,n.params);return;}
     if (n.method === 'thread/started') {
-      try { const t = threadFrom(n.params.thread); if (roots.some(r => inside(r, t.cwd))) threads.set(t.id, { ...threads.get(t.id), ...t }); } catch { /* ignore unrelated malformed metadata */ }
+      try { const t = threadFrom(n.params.thread); if (roots.some(r => inside(r, t.cwd)) || adapter.isSubagent(t.id)) threads.set(t.id, { ...threads.get(t.id), ...t }); } catch { /* ignore unrelated malformed metadata */ }
     }
     const id = typeof n.params.threadId === 'string' ? n.params.threadId : n.method === 'thread/started' ? (n.params.thread as Thread | undefined)?.id : undefined;
     if (n.method === 'thread/disconnected' && id) {
@@ -253,22 +327,22 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         const state = { threadId: id, uncertain: true, error: '执行连接已断开，结果未知；请核对历史后恢复。' + (typeof n.params.error === 'string' ? '\n' + n.params.error : '') };
         if (threads.has(id)) applyNotice(threads.get(id)!, { method: 'viewer/executionState', params: state });
         for (const [key, request] of pending) if (request.params.threadId === id) {
-          pending.delete(key);publish('viewer/requestResolved', { id: key });
+          resolvePending(key,request);
         }
         publish('viewer/executionState', state);
       }
     }
     if (id && threads.has(id)) applyNotice(threads.get(id)!, n);
-    if(n.method==='thread/archived' && id){publish('viewer/threadArchived',{threadId:id});resumedThreads.delete(id);threads.delete(id);uncertain.delete(id);return;}
+    if(n.method==='thread/archived' && id){clearSubagentRequests(id);publish('viewer/threadArchived',{threadId:id});resumedThreads.delete(id);threads.delete(id);uncertain.delete(id);return;}
     if (n.method === 'turn/started' && id) uncertain.delete(id);
     const failure=autoReviewFailure(n);
     if(id && threads.has(id) && failure){reviewFailures.set(id,failure);publish('viewer/autoReviewFailure',{threadId:id,failure});}
     if (n.method === 'turn/completed' && id) {
       uncertain.delete(id);
-      for (const [key, p] of pending) if (p.params.threadId === id && (p.method !== 'mcpServer/elicitation/request' || p.params.turnId === (n.params.turn as Turn).id)) pending.delete(key);
+      for (const [key, p] of pending) if (p.params.threadId === id && (p.method !== 'mcpServer/elicitation/request' || p.params.turnId === (n.params.turn as Turn).id)) resolvePending(key,p);
     }
     if (n.method === 'serverRequest/resolved') {
-      for (const [key, p] of pending) if (p.rpcId === n.params.requestId) pending.delete(key);
+      for (const [key, p] of pending) if (p.rpcId === n.params.requestId) {pending.delete(key);if(p.rootThreadId)publish('viewer/requestResolved',{id:key,threadId:hybrid.logical(p.rootThreadId)});}
     }
     const watchRun = id ? watchdogs.activeForThread(id) : undefined;
     if (id && threads.has(id)) publish(n.method, { ...n.params, threadId: id, ...(watchRun ? { watchdogRunId: watchRun.id } : {}) });
@@ -281,10 +355,12 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       adapter.respond(m.id,{success:false,contentItems:[{type:'inputText',text:'material_read 已停用。请使用 Codex 原生工具按需搜索、读取当前 vault 文件。'}]}); return;
     }
     const known = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval', 'item/tool/requestUserInput', 'mcpServer/elicitation/request'];
-    if (!known.includes(method) || typeof params.threadId !== 'string' || !threads.has(params.threadId)) { adapter.unsupported(m.id); return; }
+    if (!known.includes(method) || typeof params.threadId !== 'string') { adapter.unsupported(m.id); return; }
+    const owner=adapter.subagentOwner(params.threadId);
+    if(owner?(!owner.live||!threads.has(owner.rootThreadId)):!threads.has(params.threadId)){adapter.unsupported(m.id);return;}
     const id = randomUUID();
     const evidence=windowsEvidence(params);
-    const p = { id, rpcId: m.id, method, params, windows: evidence.length>0, windowsEvidence:evidence };
+    const p = { id, rpcId: m.id, method, params, windows: evidence.length>0, windowsEvidence:evidence, ...(owner?{rootThreadId:owner.rootThreadId,subagent:{threadId:params.threadId,role:owner.role,model:owner.model,runtimeId:owner.runtimeId,workflow:owner.workflow}}:{}) };
     pending.set(id, p); publish('viewer/request', publicRequest(p) as unknown as Obj);
   });
   function requireCodexThread(id:string){if(id.startsWith('antigravity:'))throw new HttpError(410,'此会话所属运行时已移除，历史数据仍保留');}
@@ -296,6 +372,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     const job = (async () => {
       const read = metadata || threadFrom((await adapter.call('thread/read', { threadId: id, includeTurns: false })).thread);
       await directory(read.cwd, roots);
+      if(adapter.isSubagent(id))throw new HttpError(409,'子代理会话仅供在右侧面板只读查看');
       if(read.readOnly)throw new HttpError(409,'旧版 Antigravity 会话仅供查看，请新建会话继续');
       // Unknown executions remain readable without resuming or replaying their input.
       if(read.executionUncertain)return readThread(id,true);
@@ -321,6 +398,14 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     opening.set(id, job);
     try { return await job; } finally { opening.delete(id); }
   }
+  async function authorizeThreadCwd(id: string, cwd: string) {
+    const owner = adapter.subagentOwner(id);
+    if (owner) {
+      const rootCwd = owner.rootCwd || threads.get(owner.rootThreadId)?.cwd;
+      if (rootCwd) return directory(rootCwd, roots);
+    }
+    return directory(cwd, roots);
+  }
   async function readThread(id: string, history = false) {
     requireCodexThread(id);
 
@@ -328,13 +413,20 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     let fresh: Thread;
     try { fresh = threadFrom((await adapter.call('thread/read', { threadId: id, includeTurns: history })).thread); }
     catch (error) {
-      // Codex creates the rollout before writing metadata; its connected snapshot remains usable.
-      if (!history && live && threads.get(id)===live && resumedThreads.has(id) && runtimeOf(live)==='codex' && error instanceof Error && /rollout at .+ is empty$/s.test(error.message)) {
-        await directory(live.cwd, roots); return live;
+      if (live && threads.get(id) === live && error instanceof Error) {
+        // Codex creates the rollout before writing metadata; its connected snapshot remains usable.
+        const emptyRollout = /rollout at .+ is empty$/s.test(error.message);
+        const connectedCodex = !history && resumedThreads.has(id) && runtimeOf(live) === 'codex' && emptyRollout;
+        const unmaterializedChild = adapter.isSubagent(id) && (emptyRollout ||
+          /thread .+ is not materialized yet|no rollout found for thread id/i.test(error.message) ||
+          (!history && /thread not (?:found|loaded)|conversation not found/i.test(error.message)));
+        if (connectedCodex || unmaterializedChild) {
+          await authorizeThreadCwd(id, live.cwd); return live;
+        }
       }
       throw error;
     }
-    await directory(fresh.cwd, roots);
+    await authorizeThreadCwd(id, fresh.cwd);
     if (!history) return fresh;
     const latest = threads.get(id);
     const t = latest ? Object.assign(latest, mergeAgentHistory(fresh, latest, (revisions.get(latest) || 0) !== (revision || 0))) : fresh;
@@ -470,20 +562,28 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     do {const r=await adapter.call('model/list',{limit:100,cursor});data.push(...r.data as Model[]);for(const [runtime,error] of Object.entries(object(r.runtimeErrors)))errors['models:'+runtime]=String(error);cursor=r.nextCursor;}while(cursor && data.length<1000);
     return contextModels(data,codexHome);
   }
-  function settingsCatalog(forceReload=false) {
-    if (!forceReload && controlSettings && controlSettings.expires > Date.now()) return controlSettings.promise;
-    const errors:Record<string,string>={};
-    const safe=async <T>(key:string,job:Promise<T>,fallback:T)=>job.catch(e=>{errors[key]=e.message;return fallback;});
-    const entry={expires:Date.now()+60_000,promise:Promise.all([safe('models',models(errors),[]),safe('modes',modes(),[])]).then(([models,modes])=>{
-      if(Object.keys(errors).length && controlSettings===entry)controlSettings=undefined;
-      return {models,modes,errors};
-    })};
-    controlSettings=entry;return entry.promise;
+  async function settingsCatalog(forceReload=false) {
+    if (forceReload || !controlSettings || controlSettings.expires <= Date.now()) {
+      const errors:Record<string,string>={};
+      const safe=async <T>(key:string,job:Promise<T>,fallback:T)=>job.catch(e=>{errors[key]=e.message;return fallback;});
+      const entry={expires:Date.now()+60_000,promise:Promise.all([safe('models',models(errors),[]),safe('modes',nativeModes(),[])]).then(([models,modes])=>{
+        if(Object.keys(errors).length && controlSettings===entry)controlSettings=undefined;
+        return {models,modes,errors};
+      })};
+      controlSettings=entry;
+    }
+    const catalog = await controlSettings.promise;
+    if (!catalog.modes.some(m => m.mode === 'default')) return catalog;
+    const hubModes = await listHubModes(options.dataDir);
+    return { ...catalog, modes: [...catalog.modes, ...hubModes.filter(hub => !catalog.modes.some(m => m.mode === hub.mode))] };
   }
   async function newThreadOptions(cwd:string) {
-    const [catalog,settings,account]=await Promise.all([models(),adapter.call('config/read',{cwd}),adapter.call('account/read',{}).catch(()=>null)]);
+    const [catalog,settings,account,policy]=await Promise.all([models(),adapter.call('config/read',{cwd}),adapter.call('account/read',{}).catch(()=>null),readDefaultModelPolicy(options.dataDir)]);
     const config=object(settings.config);
-    return {models:catalog,defaultModel:typeof config.model==='string'?config.model:catalog.find(m=>m.isDefault)?.model||catalog[0]?.model||'',contextReason:account?contextReason(account,config):'暂时无法确认账号是否支持实验上下文管理'};
+    const officialDefault=catalog.find(m=>m.isDefault)?.model||'';
+    const configuredModel=typeof config.model==='string'&&config.model?config.model:'';
+    const defaultModel=policy.followOfficialDefault?officialDefault||configuredModel||catalog[0]?.model||'':configuredModel||officialDefault||catalog[0]?.model||'';
+    return {models:catalog,defaultModel,contextReason:account?contextReason(account,config):'暂时无法确认账号是否支持实验上下文管理'};
   }
   async function configuredReviewer(_cwd:string,threadId=''):Promise<'user'|'auto_review'> {
     return await effectivePermissionMode(options.dataDir,hybrid.logical(threadId),threadId)==='auto'?'auto_review':'user';
@@ -519,6 +619,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   }
   async function interruptTurn(t: Thread, turn?: Turn) {
     if (turn && turn.status !== 'inProgress') throw new HttpError(409, '目标轮次已结束，消息未发送，请确认后重试');
+    adapter.pauseSubagentWake(t.id, true);
     await refreshGoal(t, true);
     const resumeGoal = t.goal?.status === 'active' ? t.goal : undefined;
     if (resumeGoal) await writeGoal(t, { status: 'paused' });
@@ -536,23 +637,22 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     const run=watchdogs.activeForThread(t.id);if(run)await finishWatchdog(run,turn);
     return resumeGoal;
   }
-  async function modes() {
-    const data = (await adapter.call('collaborationMode/list',{})).data as {mode:string;name:string}[];
-    return data.some(m=>m.mode==='default') && !data.some(m=>m.mode==='commander') ? [...data,{mode:'commander',name:'Commander'}] : data;
+  async function nativeModes(): Promise<ModeOption[]> {
+    return (await adapter.call('collaborationMode/list',{})).data as ModeOption[];
   }
   async function validateSettings(t: Thread, s: Settings, forceReload=false) {
-    if (typeof s.model!=='string' || !(s.effort===null || typeof s.effort==='string') || !['default','plan','commander'].includes(s.mode) || !(s.serviceTier===undefined || s.serviceTier===null || typeof s.serviceTier==='string' && s.serviceTier.length>0)) throw new HttpError(400,'无效模型设置');
+    if (typeof s.model!=='string' || !(s.effort===null || typeof s.effort==='string') || !isValidMode(s.mode) || !(s.serviceTier===undefined || s.serviceTier===null || typeof s.serviceTier==='string' && s.serviceTier.length>0)) throw new HttpError(400,'无效模型设置');
     const {models:catalog,modes:availableModes,errors}=await settingsCatalog(forceReload), model=catalog.find(m=>m.model===s.model);
     if(errors.models||(!model && errors['models:'+runtimeForModel(s.model)]))throw new HttpError(503,'模型目录暂时无法读取，请重新加载配置后重试');
     if(!model && s.model!==t.settings?.model)throw new HttpError(400,'模型不在当前可用列表');
     if(model && s.effort!==null && !model.supportedReasoningEfforts.some(e=>e.reasoningEffort===s.effort))throw new HttpError(400,'此模型不支持所选思考强度');
-    if(model?.supportedModes && !model.supportedModes.includes(s.mode))throw new HttpError(400,'此模型不支持所选模式');
+    if(!modelSupportsMode(model,s.mode))throw new HttpError(400,'此模型不支持所选模式');
     if(s.serviceTier && s.serviceTier!=='default' && !model?.serviceTiers?.some(tier=>tier.id===s.serviceTier) && !(s.model===t.settings?.model && s.serviceTier===t.settings.serviceTier))throw new HttpError(400,'此模型不支持所选速度');
     if(errors.modes)throw new HttpError(503,'模式目录暂时无法读取，请重试');
     if(!availableModes.some(m=>m.mode===s.mode))throw new HttpError(400,'当前 CLI 不支持所选模式');
     if(t.contextManagement && model?.supportsExperimentalContext!==true)throw new HttpError(400,'此会话已开启实验上下文管理，请选择支持该功能的模型，或新建普通会话');
   }
-  const collaborationMode = async (s: Settings) => ({mode:s.mode==='plan'?'plan':'default',settings:{model:s.model,reasoning_effort:s.effort,developer_instructions:s.mode==='commander'?await readCommanderInstructions(options.dataDir):null}});
+  const collaborationMode = async (s: Settings) => ({mode:s.mode==='plan'?'plan':'default',settings:{model:s.model,reasoning_effort:s.effort,developer_instructions:isHubMode(s.mode)?await readHubModeInstructions(options.dataDir,s.mode):null}});
   async function imageInput(t:Thread,a:Awaited<ReturnType<typeof uploads.get>>):Promise<Obj>{
     hybrid.grantAttachment(t.id,a.id);
     return adapter.imageInput(runtimeOf(t),a);
@@ -579,10 +679,12 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   }
   async function startTurn(t:Thread,input:Obj[],settings?:Settings,clientUserMessageId?:unknown,reviewer?:'user'|'auto_review',additionalContext?:Obj,carriedImages=false) {
     const cwd=await directory(t.cwd,roots);
+    adapter.pauseSubagentWake(t.id, false);
     reviewer ??= await configuredReviewer(cwd,t.id);await syncReviewer(t,reviewer);
-    const modeSettings = settings ?? (t.settings?.mode === 'commander' ? t.settings : undefined);
+    const modeSettings = settings ?? (isHubMode(t.settings?.mode) ? t.settings : undefined);
     // Model presets can default summaries to none; request readable summaries for Viewer turns.
-    const result=await hybrid.startWithContext(t.id,{threadId:t.id,cwd,input,summary:'auto',...(additionalContext?{additionalContext}:{}),...(clientUserMessageId?{clientUserMessageId}:{}),collaborationMode:modeSettings?await collaborationMode(modeSettings):undefined,serviceTier:settings?.serviceTier,...permissionPolicy(await effectivePermissionMode(options.dataDir,hybrid.logical(t.id),t.id),cwd),approvalsReviewer:reviewer},params=>adapter.call('turn/start',params),carriedImages);
+    const effective=await effectivePermissions(options.dataDir,hybrid.logical(t.id),t.id);
+    const result=await hybrid.startWithContext(t.id,{threadId:t.id,cwd,input,summary:'auto',...(additionalContext?{additionalContext}:{}),...(clientUserMessageId?{clientUserMessageId}:{}),collaborationMode:modeSettings?await collaborationMode(modeSettings):undefined,serviceTier:settings?.serviceTier,...permissionPolicy(effective.mode,cwd,effective.networkAccess),approvalsReviewer:reviewer},params=>adapter.call('turn/start',params),carriedImages);
     if(settings)t.settings={...t.settings,...settings};
     if(runtimeForThread(t.id)==='antigravity')t.approvalsReviewer=reviewer;
     applyNotice(t,{method:'turn/started',params:{threadId:t.id,turn:result.turn}});
@@ -798,6 +900,32 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     // Migrate authenticated pre-port cookies once; an explicit port cookie always takes precedence.
     return ownCookie !== undefined ? ownCookie.slice(cookieName.length + 1) : cookies.find(s => s.startsWith('viewer='))?.slice('viewer='.length) || '';
   }
+  async function contextTool(b: Obj) {
+    const caller = object(b._meta || {}).threadId;
+    if(typeof caller!=='string'||!threads.has(caller))throw new HttpError(403,'上下文工具缺少已绑定的原生会话身份');
+    await directory(threads.get(caller)!.cwd,roots);
+    if(b.name==='read_attachment'){
+      const args=object(b.arguments||{}),id=string(args.id);
+      if(!hybrid.hasAttachment(caller,id))throw new HttpError(403,'此会话未附加该文件');
+      const file=await uploads.get(id);
+      return args.page===undefined?uploads.range(file,Number(args.offset??0)):uploads.pdfPage(file,Number(args.page));
+    }
+    if(b.name==='read_context')return hybrid.readContext(caller,object(b.arguments||{}));
+    throw new HttpError(404,'未知上下文工具');
+  }
+  async function referenceTool(b: Obj) {
+    const targetId=object(b._meta || {}).threadId;
+    if(typeof targetId!=='string')throw new HttpError(403,'原生工具未提供有效会话身份');
+    if(!threads.has(targetId))throw new HttpError(403,'引用工具需要当前已打开的会话');
+    await directory(threads.get(targetId)!.cwd,roots);
+    return references.tool(hybrid.logical(targetId),string(b.name),object(b.arguments || {}),(source,history)=>referenceSource(targetId,source,history));
+  }
+  const mcpServices = {
+    context: { token: contextToken, tools: contextTools, instructions: contextInstructions, call: contextTool, launch: contextLaunch },
+    watchdogs: { token: watchdogToken, tools: watchdogTools, instructions: watchdogInstructions, call: watchdogTool, launch: watchdogLaunch },
+    references: { token: referenceToken, tools: referenceTools, call: referenceTool, launch: referencesLaunch },
+  };
+
   async function handler(req: IncomingMessage, res: ServerResponse) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -816,33 +944,16 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     const url = new URL(req.url || '/', requestOrigin); let p = url.pathname;
     if (requestOrigin !== origin && p.startsWith('/internal/')) throw new HttpError(403, '此接口仅供本机工具调用');
     if (peerAuth && (p === '/api/vault' || p.startsWith('/api/vault/'))) throw new HttpError(403, '节点凭据不能管理插件配对');
-    if(p==='/internal/context' && req.method==='POST'){
-      if(req.socket.remoteAddress!=='127.0.0.1'||!equal(req.headers.authorization||'', 'Bearer '+contextToken))throw new HttpError(401,'无效工具凭据');
-      const b=await body(req),meta=object(b._meta||{});
-      const caller=meta.threadId;
-      if(typeof caller!=='string'||!threads.has(caller))throw new HttpError(403,'上下文工具缺少已绑定的原生会话身份');
-      await directory(threads.get(caller)!.cwd,roots);
-      if(b.name==='read_attachment'){
-        const args=object(b.arguments||{}),id=string(args.id);
-        if(!hybrid.hasAttachment(caller,id))throw new HttpError(403,'此会话未附加该文件');
-        const file=await uploads.get(id);
-        return json(res,args.page===undefined?await uploads.range(file,Number(args.offset??0)):await uploads.pdfPage(file,Number(args.page)));
-      }
-      if(b.name==='read_context')return json(res,hybrid.readContext(caller,object(b.arguments||{})));
-      throw new HttpError(404,'未知上下文工具');
+    const mcp = /^\/internal\/mcp\/(codex|antigravity)\/(context|watchdogs|references)$/.exec(p);
+    if (mcp) {
+      const runtime = mcp[1] as RuntimeId, service = mcp[2] as keyof typeof mcpServices;
+      return handleMcpHttp(req, res, { runtime, name: 'viewer_' + service, ...mcpServices[service] });
     }
-    if(p==='/internal/watchdogs' && req.method==='POST') {
-      if(req.socket.remoteAddress!=='127.0.0.1' || !equal(req.headers.authorization || '',`Bearer ${watchdogToken}`))throw new HttpError(401,'无效工具凭据');
-      return json(res,await watchdogTool(await body(req)));
-    }
-    if(p==='/internal/references' && req.method==='POST') {
-      if(req.socket.remoteAddress!=='127.0.0.1' || !equal(req.headers.authorization || '',`Bearer ${referenceToken}`))throw new HttpError(401,'无效工具凭据');
-      const b=await body(req),meta=object(b._meta || {});
-      const targetId=meta.threadId;
-      if(typeof targetId!=='string')throw new HttpError(403,'原生工具未提供有效会话身份');
-      if(!threads.has(targetId))throw new HttpError(403,'引用工具需要当前已打开的会话');
-      await directory(threads.get(targetId)!.cwd,roots);
-      return json(res,await references.tool(hybrid.logical(targetId),string(b.name),object(b.arguments || {}),(source,history)=>referenceSource(targetId,source,history)));
+    const legacyMcp = /^\/internal\/(context|watchdogs|references)$/.exec(p);
+    if (legacyMcp && req.method === 'POST') {
+      const spec = mcpServices[legacyMcp[1] as keyof typeof mcpServices];
+      authorizeMcp(req, spec.token);
+      return json(res, await spec.call(await body(req)));
     }
     if (!pluginVault && !['GET','HEAD'].includes(req.method || '') && req.headers.origin !== requestOrigin && p!=='/api/vault/pair') throw new HttpError(403, '需要同源请求');
     if(p==='/api/vault/pair' && req.method==='POST') {
@@ -853,9 +964,12 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     if (p === '/healthz' && req.method === 'GET') return json(res, { ok: true });
     if (p === '/' && req.method === 'GET' && url.searchParams.has('token')) {
       if (!equal(url.searchParams.get('token') || '', token)) throw new HttpError(401, '启动链接已失效');
-      for (const [id, expires] of sessions) if (expires < Date.now()) sessions.delete(id);
       const previous = browserSession(req);
-      const session = (sessions.get(previous) || 0) > Date.now() ? previous : secret(); sessions.set(session, Date.now() + 86400_000);
+      const now = Date.now();
+      const session = (sessions.get(previous) || 0) > now ? previous : secret();
+      sessions.set(session, now + 86400_000);
+      sessionPersistedAt.set(session, now);
+      await persistAuth();
       const ui = url.searchParams.get('ui');
       res.writeHead(303, { Location: ui === 'mobile' || ui === 'desktop' ? '/?ui=' + ui : '/', 'Set-Cookie': `${cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${cookieSuffix}` }); res.end(); return;
     }
@@ -867,7 +981,12 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     }
     // Cached static assets must not carry session cookies; page/API access renews both deadlines.
     if (!peerAuth && !pluginVault && session && (p === '/' || p.startsWith('/api/'))) {
-      sessions.set(session, Date.now() + 86400_000);
+      const now = Date.now();
+      sessions.set(session, now + 86400_000);
+      if (now - (sessionPersistedAt.get(session) || 0) >= 5 * 60_000) {
+        sessionPersistedAt.set(session, now);
+        void persistAuth().catch(() => {});
+      }
       res.setHeader('Set-Cookie', `${cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${cookieSuffix}`);
     }
     const remote = hostRoute(req.url || '');
@@ -878,23 +997,29 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       throw new HttpError(405, '机器配置请在本机 hosts.json 中修改');
     }
     if(pluginVault) {
-      const safe=/^\/api\/(?:events|usage|watchdogs|runtimes|controls|thread-options|directories(?:\/pick)?|threads(?:\/[^/]+(?:\/(?:open|turns|interrupt|recover|operations|name|archive|subagents|references(?:\/[^/]+)?|goal(?:\/clear)?))?)?|requests\/[^/]+|files\/(?:preview|image|open|reveal)|attachments|vault\/binding)$/.test(p);
+      const safe=/^\/api\/(?:events|usage|watchdogs|runtimes|controls|thread-options|directories(?:\/pick)?|threads(?:\/[^/]+(?:\/(?:open|turns|interrupt|recover|operations|name|archive|subagents(?:\/stop)?|references(?:\/[^/]+)?|goal(?:\/clear)?))?)?|requests\/[^/]+|files\/(?:preview|image|open|reveal)|attachments|vault\/binding)$/.test(p);
       if(!safe || p==='/api/usage' && req.method!=='GET' || p==='/api/watchdogs' && req.method!=='GET')throw new HttpError(403,'此操作不支持从插件调用');
       if(url.searchParams.has('cwd'))await directory(string(url.searchParams.get('cwd')),roots);
       const threadId=/^\/api\/threads\/([^/]+)/.exec(p)?.[1] || url.searchParams.get('threadId');
-      if(threadId) {const t=await readThread(decodeURIComponent(threadId));await directory(t.cwd,roots);}
-      if(p.startsWith('/api/requests/')) {const id=decodeURIComponent(p.slice('/api/requests/'.length)),r=pending.get(id);if(!r)throw new HttpError(404,'审批不存在');const t=threads.get(String(r.params.threadId));if(!t)throw new HttpError(403,'审批会话未打开');await directory(t.cwd,roots);}
+      if(threadId) {const t=await readThread(decodeURIComponent(threadId));await authorizeThreadCwd(t.id, t.cwd);}
+      if(p.startsWith('/api/requests/')) {const id=decodeURIComponent(p.slice('/api/requests/'.length)),r=pending.get(id);if(!r)throw new HttpError(404,'审批不存在');const ownerThreadId=r.rootThreadId||String(r.params.threadId);const t=threads.get(ownerThreadId);if(!t)throw new HttpError(403,'审批会话未打开');await directory(t.cwd,roots);}
     }
     if(p==='/api/vault/binding' && pluginVault)return json(res,{binding:pluginVault});
-    if (restarting && p.startsWith('/api/') && p !== '/api/events') throw new HttpError(409, '整个后端正在重启，请稍候');
+    if (restarting && p.startsWith('/api/') && p !== '/api/events' && !(p === '/api/restart' && req.method === 'POST')) throw new HttpError(409, '整个后端正在重启，请稍候');
     if(p==='/api/permissions/default') {
-      if(req.method==='PUT'){await saveDefaultPermissionMode(options.dataDir,(await body(req)).mode);publish('viewer/defaultPermissionsChanged');}
+      if(req.method==='PUT'){await saveDefaultPermissions(options.dataDir,await body(req));publish('viewer/defaultPermissionsChanged');}
       else if(req.method!=='GET')throw new HttpError(405,'仅支持 GET 或 PUT');
-      return json(res,{mode:await readDefaultPermissionMode(options.dataDir)});
+      return json(res,await readDefaultPermissions(options.dataDir));
+    }
+    if(p==='/api/model/default-policy') {
+      if(req.method==='PUT'){await saveDefaultModelPolicy(options.dataDir,await body(req));publish('viewer/defaultModelPolicyChanged');}
+      else if(req.method!=='GET')throw new HttpError(405,'仅支持 GET 或 PUT');
+      return json(res,await readDefaultModelPolicy(options.dataDir));
     }
     const fallbackRoute=/^\/api\/threads\/([^/]+)\/permissions\/fallback$/.exec(p);
     if(fallbackRoute && req.method==='POST'){
       const id=hybrid.native(decodeURIComponent(fallbackRoute[1])),b=await body(req);
+      if(adapter.isSubagent(id))throw new HttpError(409,'子代理会话仅供在右侧面板只读查看');
       const failure=reviewFailures.get(id);
       if(!failure||b.failureId!==failure.id)throw new HttpError(409,'审批失败记录已更新，请刷新后重试');
       if(!['manual','bypass','dismiss'].includes(String(b.mode)))throw new HttpError(400,'无效切换方式');
@@ -922,37 +1047,64 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       const id=hybrid.native(decodeURIComponent(permissionsRoute[1]));
       const t=await readThread(id);await directory(t.cwd,roots);
       if(req.method==='PUT') {
-        const mode=permissionMode((await body(req)).mode);
+        if(adapter.isSubagent(id))throw new HttpError(409,'子代理会话仅供在右侧面板只读查看');
+        const b=await body(req);
+        if(!('mode' in b)&&!('networkAccess' in b))throw new HttpError(400,'须提供 mode 或 networkAccess');
+        const patch={...('mode' in b?{mode:permissionMode(b.mode)}:{}),...('networkAccess' in b?{networkAccess:networkAccessMode(b.networkAccess)}:{})};
         if(busy.has(id)||uncertain.has(id)||opening.has(id)||t.status?.type==='active'||t.turns?.some(v=>v.status==='inProgress')||requestsFor(id).length||watchdogs.activeForThread(id))
           throw new HttpError(409,'请先结束或中断当前轮次，并暂停 Goal 和 Watchdog，再修改审批模式');
         busy.add(id);
         try {
           await refreshGoal(t,true);
           if(t.goal?.status==='active'||threads.get(id)?.status?.type==='active')throw new HttpError(409,'请先暂停 Goal 并结束当前轮次');
-          await savePermissionMode(options.dataDir,hybrid.logical(id),mode);
+          const saved=await saveThreadPermissions(options.dataDir,hybrid.logical(id),patch);
+          publish('viewer/permissionsChanged',{threadId:id,mode:saved.mode,networkAccess:saved.networkAccess,effectiveOn:'nextTurn'});
         }
         finally {releaseThread(id);}
-        publish('viewer/permissionsChanged',{threadId:id,mode,effectiveOn:'nextTurn'});
       } else if(req.method!=='GET')throw new HttpError(405,'仅支持 GET 或 PUT');
-      const mode=await readPermissionMode(options.dataDir,hybrid.logical(id),id);
-      return json(res,{threadId:id,mode,effectiveOn:'nextTurn',approvalsReviewer:await configuredReviewer(t.cwd,id),defaultMode:await readDefaultPermissionMode(options.dataDir),failure:reviewFailures.get(id)||null,...permissionPolicy(await effectivePermissionMode(options.dataDir,hybrid.logical(id),id),t.cwd)});
+      const saved=await readThreadPermissions(options.dataDir,hybrid.logical(id),id);
+      const defaults=await readDefaultPermissions(options.dataDir);
+      const effective=await effectivePermissions(options.dataDir,hybrid.logical(id),id);
+      return json(res,{threadId:id,mode:saved.mode,networkAccess:saved.networkAccess,effectiveNetworkAccess:effective.networkAccess,effectiveOn:'nextTurn',approvalsReviewer:await configuredReviewer(t.cwd,id),defaultMode:defaults.mode,defaultNetworkAccess:defaults.networkAccess,failure:reviewFailures.get(id)||null,...permissionPolicy(effective.mode,t.cwd,effective.networkAccess)});
     }
-    const collaborationRoute=/^\/api\/threads\/([^/]+)\/(subagents|operations|recover|archive)$/.exec(p);
+    const collaborationRoute=/^\/api\/threads\/([^/]+)\/(subagents(?:\/stop)?|operations|recover|archive)$/.exec(p);
     if(collaborationRoute){
       const logical=decodeURIComponent(collaborationRoute[1]),action=collaborationRoute[2],native=hybrid.native(logical);
       const managed=hybrid.managed(logical);
-      const source=hybrid.has(logical)?hybrid.cached(logical,false):await readThread(native);await directory(managed?.workspace.source||source.cwd,roots);
-      if(managed&&(action==='recover'||action==='archive'))throw new HttpError(409,'旧版托管子代理仅保留为只读历史');
+      const source=hybrid.has(logical)?hybrid.cached(logical,false):await readThread(native);await authorizeThreadCwd(native, managed?.workspace.source || source.cwd);
+      if(managed&&(action==='recover'||action==='archive'||action==='subagents/stop'))throw new HttpError(409,'旧版托管子代理仅保留为只读历史');
+      if(adapter.isSubagent(native)&&action!=='subagents')throw new HttpError(409,'子代理会话仅供在右侧面板只读查看');
       if(action==='operations'&&hybrid.has(logical)&&req.method==='GET')return json(res,{data:hybrid.operations(logical)});
       if(action==='recover'&&req.method==='POST'){const b=await body(req);if(b.acknowledge!==true)throw new HttpError(400,'请先核对记录');return json(res,{thread:hybrid.has(logical)?await hybrid.recover(logical,b):browserThread(await recoverRuntimeThread(native)),seq});}
-      if(action==='archive'&&hybrid.has(logical)&&req.method==='POST'){await body(req);if(hybrid.uncertain(logical))throw new HttpError(409,'请先核对未知执行');await stopRuntimeThread(native);hybrid.archive(logical);publish('viewer/threadArchived',{threadId:logical});return json(res,{ok:true});}
+      if(action==='archive'&&hybrid.has(logical)&&req.method==='POST'){await body(req);if(hybrid.uncertain(logical))throw new HttpError(409,'请先核对未知执行');await stopRuntimeThread(native);for(const binding of hybrid.bindings(logical))clearSubagentRequests(binding);hybrid.archive(logical);publish('viewer/threadArchived',{threadId:logical});return json(res,{ok:true});}
+      if(action==='subagents/stop'&&req.method==='POST'){
+        await body(req);
+        let stopped=0;
+        for(const binding of hybrid.bindings(logical)){
+          stopped+=(await adapter.stopSubagents(binding)).stopped;
+          clearSubagentRequests(binding);
+          adapter.pauseSubagentWake(binding,false);
+        }
+        publish('viewer/subagentsChanged',{threadId:native});
+        return json(res,{ok:true,stopped,seq});
+      }
       if(action==='subagents'&&req.method==='GET'){
         const data=hybrid.children(logical,false),seen=new Set(data.map(t=>t.id));
         for(const ancestor of hybrid.bindings(logical)){
 
           let cursor:unknown=null;
           do {const result=await adapter.call('thread/list',{ancestorThreadId:ancestor,sourceKinds:['subAgentThreadSpawn'],limit:100,cursor});
-            for(const raw of result.data as unknown[]||[]){const t=threadFrom(raw);if(!agentParent(t)||seen.has(t.id))continue;try{await directory(t.cwd,roots);if(!threads.has(t.id))threads.set(t.id,t);data.push({...browserThread(t),parentThreadId:hybrid.logical(agentParent(t)!),turns:undefined});seen.add(t.id);}catch{}}
+            for(const raw of result.data as unknown[]||[]){
+              const t=threadFrom(raw);if(!agentParent(t)||seen.has(t.id))continue;
+              try{
+                await authorizeThreadCwd(t.id, t.cwd);
+                const cached=threads.get(t.id);
+                if(!cached)threads.set(t.id,t);
+                else {mergeThreadMetadata(cached,t);if(t.status&&!cached.turns?.some(v=>v.status==='inProgress'))cached.status=t.status;}
+                data.push({...browserThread(t,false),parentThreadId:hybrid.logical(agentParent(t)!),turns:undefined});
+                seen.add(t.id);
+              }catch{}
+            }
             cursor=result.nextCursor;
           }while(cursor);
         }
@@ -971,6 +1123,12 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         }
         throw new HttpError(409,'旧版托管子代理仅保留为只读历史');
       }
+      if(adapter.isSubagent(native)){
+        if((req.method==='GET'&&!route[2])||(req.method==='POST'&&route[2]==='/open')){
+          return json(res,{thread:{...browserThread(await readThread(native,true)),readOnly:true},requests:[],seq});
+        }
+        throw new HttpError(409,'子代理会话仅供在右侧面板只读查看');
+      }
       if(hybrid.locked(logical)&&req.method==='POST'){
         if(route[2]==='/open'){
           const thread=hybrid.cached(logical);await directory(thread.cwd,roots);
@@ -986,12 +1144,13 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       const t=await openThread(native);await directory(t.cwd,roots);
       if(t.readOnly||t.executionUncertain||hybrid.uncertain(id))throw new HttpError(409,'会话无法切换后端');
       const settings=object(b.settings) as Settings;await validateSettings(t,settings);
+      if(runtimeForModel(settings.model)!==runtimeOf(t)&&hybrid.bindings(id).some(b=>adapter.hasActiveSubagents(b)))throw new HttpError(409,'仍有子代理正在运行，请先等待完成或一键全停后再切换模型后端');
       if(hybrid.native(id)!==native)throw new HttpError(409,'会话后端已变更');
       if(b.deferIdle===true&&!watchdogs.list().some(w=>w.threadId===native&&w.state==='enabled')&&await hybrid.deferSelection(native,settings))
         return json(res,{thread:hybrid.cached(id,b.selectionOnly!==true),selectionOnly:b.selectionOnly===true,requests:requestsFor(native),seq});
       const selected=await hybrid.selectModel(native,settings,async target=>{
-        const policy=await effectivePermissionMode(options.dataDir,hybrid.logical(native),target.id);
-        await adapter.call('thread/settings/update',{threadId:target.id,collaborationMode:await collaborationMode(settings),serviceTier:settings.serviceTier,...permissionPolicy(policy,target.cwd),approvalsReviewer:policy==='auto'?'auto_review':'user'});
+        const policy=await effectivePermissions(options.dataDir,hybrid.logical(native),target.id);
+        await adapter.call('thread/settings/update',{threadId:target.id,collaborationMode:await collaborationMode(settings),serviceTier:settings.serviceTier,...permissionPolicy(policy.mode,target.cwd,policy.networkAccess),approvalsReviewer:policy.mode==='auto'?'auto_review':'user'});
         target.settings={...settings};
       });
       return json(res,{thread:browserThread(selected),requests:requestsFor(selected.id),seq});
@@ -1003,9 +1162,22 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       await body(req);
       if (!options.restart) throw new HttpError(501, '当前启动方式不支持重启整个后端');
       const active = (t: Thread) => t.goal?.status === 'active' || t.status?.type === 'active' || t.turns?.some(turn => turn.status === 'inProgress');
-      if (restarting || transfers.busy || hybrid.busy || activeRequests || opening.size || naming.size || busy.size || pending.size || uncertain.size || finishing.size || watchdogs.active().length || (online && recovering))
-        throw new HttpError(409, '仍有请求、审批或检查未结束，请等待完成后再重启');
-      if ([...threads.values()].some(active)) throw new HttpError(409, '仍有任务正在运行，请先停止任务再重启');
+      const blockers: string[] = [];
+      if (activeRequests.size) blockers.push(`写请求(${activeRequests.size})：${[...new Set(activeRequests.values())].join('、')}`);
+      if (opening.size) blockers.push(`打开会话(${opening.size})`);
+      if (naming.size) blockers.push(`标题生成(${naming.size})`);
+      if (busy.size) blockers.push(`会话操作(${busy.size})`);
+      if (pending.size) blockers.push(`待处理审批(${pending.size})`);
+      if (uncertain.size) blockers.push(`未确认会话(${uncertain.size})`);
+      if (finishing.size) blockers.push(`定时任务收尾(${finishing.size})`);
+      const activeChecks = watchdogs.active().length;
+      if (activeChecks) blockers.push(`定时检查(${activeChecks})`);
+      if (online && recovering) blockers.push('定时任务恢复中');
+      if (transfers.busy) blockers.push('文件传输中');
+      if (hybrid.busy) blockers.push('会话切换中');
+      if (restarting) blockers.push('正在重启中');
+      if (blockers.length) throw new HttpError(409, '仍有请求、审批或检查未结束（' + blockers.join('、') + '），请等待完成后再重启');
+      if ([...threads.values()].some(t => active(t) || adapter.hasActiveSubagents(t.id))) throw new HttpError(409, '仍有任务正在运行，请先停止任务再重启');
       restarting = true;
       let accepted = false;
       try {
@@ -1194,7 +1366,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         }
       }));
       for (const t of page) {
-        if(!hybrid.visible(t)||hybrid.managed(t.id))continue;
+        if(!hybrid.visible(t)||hybrid.managed(t.id)||agentParent(t)||adapter.isSubagent(t.id))continue;
         const root = projects.get(t.cwd); if (!root) continue;
         const cached = threads.get(t.id);
         if (cached) mergeMetadata(cached, t, previousNames.get(t.id));
@@ -1253,7 +1425,10 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       if(b.settings===undefined&&!clear&&(update.status==='active'||update.objective!==undefined))b.settings=hybrid.nextSettings(t.id);
       if(b.settings!==undefined){
         const settings=object(b.settings) as Settings;await validateSettings(t,settings);
-        if(runtimeForModel(settings.model)!==runtimeOf(t)){t=await hybrid.selectModel(t.id,settings);responseRuntime.set(res,t.id);requestRuntime.set(req,t.id);}
+        if(runtimeForModel(settings.model)!==runtimeOf(t)){
+          if(hybrid.bindings(hybrid.logical(t.id)).some(b=>adapter.hasActiveSubagents(b)))throw new HttpError(409,'仍有子代理正在运行，请先等待完成或一键全停后再切换模型后端');
+          t=await hybrid.selectModel(t.id,settings);responseRuntime.set(res,t.id);requestRuntime.set(req,t.id);
+        }
       }
       if (busy.has(t.id) || uncertain.has(t.id)) throw new HttpError(409, '上次操作尚未确认，请等待或刷新状态');
       if (watchdogs.activeForThread(t.id)) throw new HttpError(409, 'Watchdog 正在执行，请等待结束后管理 Goal');
@@ -1269,7 +1444,8 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
           await validateSettings(t, settings);
           const cwd = await directory(t.cwd, roots), reviewer = await configuredReviewer(cwd,t.id);
           await syncReviewer(t, reviewer);
-          await adapter.call('thread/settings/update', { threadId: t.id, collaborationMode: await collaborationMode(settings), serviceTier: settings.serviceTier, summary: 'auto', ...permissionPolicy(await effectivePermissionMode(options.dataDir,hybrid.logical(t.id),t.id),cwd), approvalsReviewer: reviewer });
+          const effective=await effectivePermissions(options.dataDir,hybrid.logical(t.id),t.id);
+          await adapter.call('thread/settings/update', { threadId: t.id, collaborationMode: await collaborationMode(settings), serviceTier: settings.serviceTier, summary: 'auto', ...permissionPolicy(effective.mode,cwd,effective.networkAccess), approvalsReviewer: reviewer });
           t.settings = {...t.settings,...settings};
           await hybrid.deliverPendingContext(t.id,async (text,receipt)=>{
             await adapter.call('thread/inject_items',{threadId:t.id,items:[goalHistoryItem(text,receipt)]});
@@ -1304,7 +1480,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       }
     }
 
-    const match = /^\/api\/threads\/([^/]+)(?:\/(open|turns|interrupt|name|archive|subagents))?$/.exec(p);
+    const match = /^\/api\/threads\/([^/]+)(?:\/(open|turns|interrupt|name|archive))?$/.exec(p);
     if (match) {
       let id = decodeURIComponent(match[1]); const action = match[2];
       if(req.method==='POST' && action==='archive'){
@@ -1312,26 +1488,11 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         if(busy.has(id)||uncertain.has(id)||requestsFor(id).length||t.status?.type==='active'||live?.turns?.some(turn=>turn.status==='inProgress')||t.goal?.status==='active'||watchdogs.list().some(w=>w.threadId===id&&(w.state==='enabled'||w.running)))throw new HttpError(409,'请先停止任务、Goal 和定时监控，再删除会话');
         busy.add(id);try{await adapter.call('thread/archive',{threadId:id});publish('viewer/threadArchived',{threadId:id});resumedThreads.delete(id);threads.delete(id);uncertain.delete(id);return json(res,{ok:true});}finally{releaseThread(id);}
       }
-      if (req.method === 'GET' && action === 'subagents') {
-        await readThread(id);
-        const data: Thread[] = [];
-        let cursor: string | null = null;
-        do {
-          const result = await adapter.call('thread/list', { ancestorThreadId: id, sourceKinds: ['subAgentThreadSpawn'], limit: 100, cursor });
-          for (const raw of result.data as unknown[] || []) {
-            const t = threadFrom(raw);
-            if (!agentParent(t)) continue;
-            try { await directory(t.cwd, roots); if (!threads.has(t.id)) threads.set(t.id, { ...t, turns: undefined }); data.push({ ...t, turns: undefined }); } catch { /* outside authorized roots */ }
-          }
-          cursor = typeof result.nextCursor === 'string' ? result.nextCursor : null;
-        } while (cursor);
-        return json(res, { data, seq });
-      }
       if (req.method === 'GET' && !action) {
         if (url.searchParams.get('refresh') === '1') return json(res, { thread: browserThread(await readThread(id, true)), requests: requestsFor(id), seq });
         if (threads.has(id)) { const t = threads.get(id)!; await refreshGoal(t); return json(res, { thread: browserThread(t), requests: requestsFor(id), uncertain: uncertain.has(id), seq }); }
         const t = threadFrom((await adapter.call('thread/read', { threadId: id, includeTurns: true })).thread);
-        await directory(t.cwd, roots); await refreshGoal(t); return json(res, { thread: browserThread(t), requests: [], seq });
+        await authorizeThreadCwd(id, t.cwd); await refreshGoal(t); return json(res, { thread: browserThread(t), requests: [], seq });
       }
       if (req.method === 'POST' && action === 'open') {
         const cached=threads.has(id);
@@ -1407,6 +1568,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
           const selected=object(b.settings) as Settings;await validateSettings(t,selected);
           if(runtimeForModel(selected.model)!==runtimeOf(t)){
             if(delivery!=='start'||queued.length)throw new HttpError(409,'请先结束当前执行并确认排队消息，再切换模型后端');
+            if(hybrid.bindings(hybrid.logical(id)).some(b=>adapter.hasActiveSubagents(b)))throw new HttpError(409,'仍有子代理正在运行，请先等待完成或一键全停后再切换模型后端');
             t=await hybrid.selectModel(t.id,selected);id=t.id;
             responseRuntime.set(res,id);requestRuntime.set(req,id);
           }
@@ -1468,16 +1630,18 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
             let inlineRemaining=snapshotLimit;
             for (const fileId of message.attachments) {
               const a = await uploads.get(fileId);
-              if (a.mime.startsWith('image/')) input.push(await imageInput(t,a));
+              const media = await adapter.mediaInput(runtimeOf(t), a);
+              hybrid.grantAttachment(t.id,a.id);
+              if (media) input.push(media);
               else{
-                hybrid.grantAttachment(t.id,a.id);
-                const part=!a.name.toLowerCase().endsWith('.pdf')&&a.size<=inlineRemaining?await uploads.range(a,0):undefined;
+                const pdf = a.mime === 'application/pdf' || a.name.toLowerCase().endsWith('.pdf');
+                const part=!pdf&&!a.mime.startsWith('audio/')&&a.size<=inlineRemaining?await uploads.range(a,0):undefined;
                 if(part?.encoding==='utf8'&&part.done){files.push({name:a.name,id:a.id,text:part.content});inlineRemaining-=a.size;}
-                else files.push({name:a.name,id:a.id,size:a.size,path:a.path,read:'viewer_context.read_attachment',...(a.name.toLowerCase().endsWith('.pdf')?{page:1}:{offset:0})});
+                else files.push({name:a.name,id:a.id,size:a.size,path:a.path,read:'viewer_context.read_attachment',...(pdf?{page:1}:{offset:0})});
               }
             }
             if (files.length) input.push({ type: 'text', text: attachmentPrefix + JSON.stringify(files), text_elements: [] });
-            referenceDisplay.set(message,input.map(p=>p.type==='text'?String(p.text):p.type==='skill'?'$'+String(p.name):'[图片附件]').join('\n'));
+            referenceDisplay.set(message,input.map(p=>p.type==='text'?String(p.text):p.type==='skill'?'$'+String(p.name):p.type==='pdf'?'[PDF 附件]':p.type==='audio'?'[音频附件]':'[图片附件]').join('\n'));
             for(const text of references.input(hybrid.logical(id),refIds))input.push({type:'text',text,text_elements:[]});
             return input;
           }
@@ -1511,6 +1675,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
           };
           if (delivery === 'steer') {
             const messageId = referenceMessageId || randomUUID();
+            adapter.pauseSubagentWake(id, false);
             activateReferences([b]);referenceDispatched=true;
             const result = await adapter.call('turn/steer', { threadId: id, expectedTurnId: target!.id, clientUserMessageId: messageId, input, ...(additionalContext ? { additionalContext } : {}) });
             if(referenceStarted){referenceAccepted=true;references.finish(hybrid.logical(id),messageId,{...result,messageId});publish('viewer/referencesChanged',{threadId:id});}
@@ -1581,7 +1746,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         }
         result = { answers };
       }
-      adapter.respond(request.rpcId, result); pending.delete(request.id); publish('viewer/requestResolved', { id: request.id,threadId:request.params.threadId }); return json(res, { ok: true });
+      adapter.respond(request.rpcId, result); pending.delete(request.id); publish('viewer/requestResolved', { id: request.id,threadId:request.rootThreadId?hybrid.logical(request.rootThreadId):request.params.threadId }); return json(res, { ok: true });
     }
     if (p === '/api/attachments' && req.method === 'POST') {
       const a = await uploads.save(req, url.searchParams.get('name') || 'attachment'); return json(res, { ...a, path: undefined });
@@ -1611,24 +1776,26 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   }
   const server = createServer((req,res) => {
     const pathname = (req.url || '').split('?')[0];
-    const tracked = pathname.startsWith('/api/') && !/^\/api\/hosts\/[^/]+\/events$/.test(pathname) && !['/api/events', '/api/restart'].includes(pathname);
-    if (tracked) activeRequests++;
+    const method = req.method || 'GET';
+    const tracked = pathname.startsWith('/api/') && !['GET', 'HEAD'].includes(method) && pathname !== '/api/restart';
+    if (tracked) activeRequests.set(req, `${method} ${pathname}`);
     void handler(req,res).catch(error => {
       if (res.headersSent) { res.destroy(); return; }
       const status = error instanceof HttpError ? error.status : 502;
       const message = error instanceof Error ? error.message : '请求失败';
       json(res, { error: message.replace(/(?:sk-[\w-]+|Bearer\s+\S+)/g, '[redacted]') }, status);
-    }).finally(() => { if (tracked) activeRequests--; });
+    }).finally(() => { if (tracked) activeRequests.delete(req); });
   });
   server.requestTimeout = 30_000; server.headersTimeout = 10_000;
   await new Promise<void>((resolve,reject) => { server.once('error',reject); server.listen(restored?.port || options.port, '127.0.0.1', resolve); });
   const address = server.address(); if (!address || typeof address === 'string') throw new Error('No address');
   origin = `http://127.0.0.1:${address.port}`;
   cookieName = `viewer_${address.port}`;
-  const launch = watchdogLaunch(`${origin}/internal/watchdogs`,watchdogToken);
-  const refLaunch = referencesLaunch(`${origin}/internal/references`,referenceToken);
-  const ctxLaunch = contextLaunch(`${origin}/internal/context`,contextToken);
-  adapter.configureLaunch({ env: {...launch.env,...refLaunch.env,...ctxLaunch.env}, args: [...launch.args,...refLaunch.args,...ctxLaunch.args, '-c', 'features.goals=true'] });
+  adapter.configureLaunch(runtime => {
+    const services = Object.values(mcpServices).map(spec => spec.launch(runtime, origin, spec.token));
+    return { env: Object.assign({}, ...services.map(service => service.env)),
+      args: [...services.flatMap(service => service.args), '-c', 'features.goals=true'] };
+  });
   const launchUrl = `${origin}/?token=${token}`;
   const publicLaunchUrl = publicOrigin ? `${publicOrigin}/?token=${token}&ui=mobile` : undefined;
   const urlFile = path.join(options.runtimeDir, 'url');
@@ -1653,6 +1820,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
       child.once('close', () => { clearTimeout(timer); resolve(); });
     }) : Promise.resolve()));
+    await adapter.closePeers();
     transfers.stop(); hosts.stop(); adapter.stop();
     for (const c of clients) c.end(); server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -1661,6 +1829,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     watchdogs.close(); references.close(); vaults.close();
     await exited;
     await hybrid.stop();
+    await authSave;
   } };
 }
 

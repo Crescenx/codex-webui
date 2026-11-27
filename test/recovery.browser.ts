@@ -79,7 +79,7 @@ test('disconnected Antigravity executions remain readable and recover without re
     assert.equal(restored.thread.turns[0].status,'failed');
     assert.equal(restored.thread.turns[0].items[1].clientId,'queued-message');
     google.emit('notice',{method:'turn/completed',params:{threadId:'native',turn:{id:'location-error',status:'failed',items:[],
-      error:{message:'Agent execution terminated due to error.'},nativeStop:{error:{modelErrorMessage:'FAILED_PRECONDITION (code 400): User location is not supported for the API use.'}}}}});
+      error:{message:'FAILED_PRECONDITION (code 400): User location is not supported for the API use.'},nativeStop:{error:{modelErrorMessage:'FAILED_PRECONDITION (code 400): User location is not supported for the API use.'}}}}});
     await expect(page.locator('#error')).toContainText('User location is not supported for the API use.');
     google.emit('notice',{method:'viewer/nameError',params:{threadId:'native',message:'自动标题生成未完成，暂用首句预览。'}});
     await expect(page.locator('#toast')).toContainText('自动标题生成未完成');

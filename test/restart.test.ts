@@ -13,6 +13,44 @@ import type { Thread } from '../shared/protocol.ts';
 const authState = (runtimeDir: string, count = 1) => JSON.stringify({ runtimeDir, expires: Date.now() + 120000, port: 8787, token: randomBytes(32).toString('base64url'),
   sessions: Array.from({ length: count }, () => [randomBytes(32).toString('base64url'), Date.now() + 86400000]) });
 
+test('a fresh Viewer with the same data directory restores the launch token and valid browser sessions', async () => {
+  const dir = await mkdtemp('/tmp/viewer-durable-auth-');
+  const dataDir = path.join(dir, 'data');
+  const authFile = path.join(dataDir, 'auth-state.json');
+  const launch = (port = 0) => serve({ roots: [dir], dataDir, runtimeDir: dir + '/run', port,
+    adapter: new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] }) });
+  let app: Awaited<ReturnType<typeof serve>> | undefined;
+  try {
+    app = await launch();
+    const launchUrl = app.launchUrl;
+    const token = new URL(launchUrl).searchParams.get('token');
+    assert.equal(JSON.parse(await readFile(authFile, 'utf8')).token, token);
+    const login = await fetch(launchUrl, { redirect: 'manual' });
+    assert.equal(login.status, 303);
+    const [cookie] = login.headers.get('set-cookie')!.split(';');
+    const [cookieName, session] = cookie.split('=');
+    const saved = JSON.parse(await readFile(authFile, 'utf8'));
+    assert.equal((await stat(authFile)).mode & 0o777, 0o600);
+    assert.equal(saved.token, token);
+    assert.ok(saved.sessions.some(([id, expires]: [string, number]) => id === session && expires > Date.now()));
+
+    await app.stop();
+    const expired = randomBytes(32).toString('base64url');
+    saved.sessions.push([expired, Date.now() - 1]);
+    await writeFile(authFile, JSON.stringify(saved));
+    app = await launch(Number(new URL(launchUrl).port));
+    assert.equal(app.launchUrl, launchUrl);
+    assert.equal((await fetch(app.origin + '/api/watchdogs', { headers: { cookie } })).status, 200);
+    const rejected = await fetch(app.origin + '/api/watchdogs', { headers: { cookie: cookieName + '=' + expired } });
+    assert.equal(rejected.status, 401);
+    assert.match((await rejected.json()).error, /登录已过期/);
+    assert.equal((await fetch(launchUrl, { redirect: 'manual' })).status, 303);
+  } finally {
+    await app?.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('restart persists private state before stopping and removes it after stop or exec failure', async t => {
   const dir = await mkdtemp('/tmp/viewer-restart-transfer-'); await chmod(dir, 0o700);
   const state = authState(dir, 2301); assert.ok(Buffer.byteLength(state) > 131072);
@@ -151,12 +189,18 @@ test('restart checks authorization, all native threads, in-flight requests, and 
     };
     const opening = post(`/threads/${hidden.id}/open`);
     while (held) await new Promise(resolve => setImmediate(resolve));
-    assert.equal((await post('/restart')).status, 409);
+    const blocked = await post('/restart');
+    assert.equal(blocked.status, 409);
+    const { error } = await blocked.json();
+    assert.ok(error.includes(`POST /api/threads/${hidden.id}/open`));
+    assert.ok(error.includes('打开会话(1)'));
     release(); assert.equal((await opening).status, 200);
     held = 'thread/loaded/list';
     const restarting = post('/restart');
     while (held) await new Promise(resolve => setImmediate(resolve));
-    assert.equal((await post('/restart')).status, 409);
+    const alreadyRestarting = await post('/restart');
+    assert.equal(alreadyRestarting.status, 409);
+    assert.match((await alreadyRestarting.json()).error, /仍有请求、审批或检查未结束（正在重启中）/);
     assert.equal((await post(`/threads/${thread.id}/turns`, { text: 'must not run', attachments: [] })).status, 409);
     release(); assert.equal((await restarting).status, 202);
     for (let i = 0; i < 100 && (!adapter.child || adapter.child.pid === pid); i++) await new Promise(resolve => setTimeout(resolve, 20));
@@ -178,4 +222,26 @@ test('restart checks authorization, all native threads, in-flight requests, and 
     await new Promise(resolve => setTimeout(resolve, 20));
     assert.equal((await post(`/threads/${hidden.id}/open`)).status, 200);
   } finally { release(); await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('Antigravity runtimeOffline clears its uncertain threads from restart blockers', async () => {
+  const dir = await mkdtemp('/tmp/viewer-restart-runtime-offline-');
+  const fake = () => new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
+  const google = fake();
+  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter: fake(), antigravity: google, restart: async () => {} });
+  try {
+    await app.adapter.start();
+    const { thread } = await app.adapter.call('thread/start', { cwd: dir, model: 'antigravity/fake-model' });
+    const id = (thread as Thread).id;
+    assert.ok(id.startsWith('agy:'));
+    const cookie = (await fetch(app.launchUrl, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0];
+    const restart = () => fetch(app.origin + '/api/restart', { method: 'POST', headers: { cookie, origin: app.origin, 'Content-Type': 'application/json' }, body: '{}' });
+    google.emit('notice', { method: 'thread/disconnected', params: { threadId: id.slice(4), status: 'unknown' } });
+    const blocked = await restart();
+    assert.equal(blocked.status, 409);
+    assert.match((await blocked.json()).error, /未确认会话\(1\)/);
+    google.emit('offline');
+    const accepted = await restart();
+    assert.equal(accepted.status, 202, await accepted.text());
+  } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
 });

@@ -8,6 +8,8 @@ test('map effort and speed to advertised tiers and restore a remembered preferen
   assert.deepEqual(settingsForModel(previous,model),{model:model.model,effort:'high',mode:'default'});
   const target={...model,model:'target',serviceTiers:[{id:'fast',name:'Fast',description:''}]};
   assert.equal(settingsForModel(previous,target).serviceTier,'fast');
+  assert.equal(settingsForModel(previous,{...target,supportsServiceTier:false}).serviceTier,undefined);
+  assert.equal(settingsForModel(previous,{...target,model:model.model,supportsServiceTier:true}).serviceTier,'fast');
   assert.equal(settingsForModel(previous,{...target,serviceTiers:[]}).serviceTier,'default');
   assert.equal(settingsForModel(previous,target,{...previous,effort:'low'}).effort,'low');
 });

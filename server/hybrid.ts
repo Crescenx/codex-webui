@@ -280,7 +280,7 @@ export class HybridSessions extends EventEmitter {
     const native=typeof n.params.threadId==='string'?n.params.threadId:undefined;
     if(!native)return n;
     const c=this.records.get(this.logical(native));if(!c)return n;if(!this.supported(c))return null;
-    if(n.method==='viewer/referencesChanged'||n.method==='viewer/threadArchived')return {method:n.method,params:{...n.params,threadId:c.id}};
+    if(n.method==='viewer/referencesChanged'||n.method==='viewer/threadArchived'||n.method==='viewer/subagentsChanged')return {method:n.method,params:{...n.params,threadId:c.id}};
     if(native!==c.active)return null;
     const p:Obj={...n.params,threadId:c.id};
     if(p.goal && object(p.goal).threadId===native)p.goal={...object(p.goal),threadId:c.id};

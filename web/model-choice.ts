@@ -1,5 +1,5 @@
 import type { DeepReadonly } from 'vue';
-import type { Model, Settings } from '../shared/protocol.ts';
+import { modelSupportsMode, type Model, type Settings } from '../shared/protocol.ts';
 import { runtimeForModel } from '../shared/runtime.ts';
 
 const effortLevels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -20,9 +20,9 @@ export function settingsForModel(previous: Settings, model: DeepReadonly<Model>,
   const efforts = model.supportedReasoningEfforts.map(e => e.reasoningEffort);
   const effort = preference.effort === null ? null : closest(preference.effort, efforts, effortLevels,
     efforts.includes(model.defaultReasoningEffort) ? model.defaultReasoningEffort : null);
-  const mode = model.supportedModes && !model.supportedModes.includes(preference.mode) ? 'default' : preference.mode;
+  const mode = !modelSupportsMode(model, preference.mode) ? 'default' : preference.mode;
   const result: Settings = { model: model.model, effort, mode };
-  if (runtimeForModel(model.model) === 'codex') {
+  if (model.supportsServiceTier ?? (runtimeForModel(model.model) === 'codex')) {
     const tiers = model.serviceTiers?.map(tier => tier.id) ?? [];
     const normalize = (tier: string) => tier === 'fast' ? 'priority' : tier;
     const wanted = preference.serviceTier;

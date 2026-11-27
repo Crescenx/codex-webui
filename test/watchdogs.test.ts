@@ -203,7 +203,7 @@ test('adaptive reports validate scope, conflicts, timing and one-off/calendar se
 
 test('per-instance watchdog launch configuration is absent from forked workers', async () => {
   const adapter = new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')], env: { ...process.env, VIEWER_TEST_BASE: 'preserved' } });
-  adapter.configureLaunch(watchdogLaunch('http://127.0.0.1:1/internal/watchdogs', 'test-only-token'));
+  adapter.configureLaunch(watchdogLaunch('codex', 'http://127.0.0.1:1', 'test-only-token'));
   const worker = adapter.fork();
   try {
     await Promise.all([adapter.start(), worker.start()]);

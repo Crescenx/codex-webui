@@ -89,6 +89,13 @@ defineExpose({ showNew: (path?: string) => folder.value?.show(path, !!path), sho
     <section class="reading-area"><Conversation ref="conversation" search-in-sidebar @find="sidebarCollapsed=false" :key="store.state.currentId" @new="folder?.show()" /></section>
     <section class="interaction-area" aria-label="输入与待处理请求">
     <section id="approvals" aria-label="待处理请求"><ApprovalCard v-for="r in approvals" :key="r.id" :request="r" /></section>
+    <div v-if="current && !store.active.value && store.runningSubagents.value > 0" id="running-subagents-banner" class="subagent-banner" role="status">
+      <span>仍有 {{ store.runningSubagents.value }} 个子代理正在后台运行</span>
+      <div class="subagent-banner-actions">
+        <button class="quiet" @click="auxiliary = 'agents'">查看子代理</button>
+        <button class="quiet danger" :disabled="store.state.agentsStopping" @click="store.stopSubagents()">{{ store.state.agentsStopping ? '停止中…' : '一键全停' }}</button>
+      </div>
+    </div>
     <Composer @skills="skills?.show($event)" />
     </section>
     <div class="footnote"><UsageBar /><span class="copy-hint">选中复制保留 LaTeX · 回复可复制完整 Markdown</span></div>

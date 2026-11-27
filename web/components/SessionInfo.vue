@@ -12,9 +12,10 @@ const desired=computed(()=>draft.value?.desired || current.value?.settings);
 const runtime=computed(()=>store.state.runtimes.find(r=>r.id===(current.value?.runtimeId || "codex")));
 const attention=computed(()=>runtime.value?.online===false || !!Object.keys(catalog.value?.errors || {}).length || store.contextBlocked.value);
 function description(s: Settings) {
-  const tier = catalog.value?.models.find(m => m.model === s.model)?.serviceTiers?.find(tier => tier.id === s.serviceTier);
+  const model = catalog.value?.models.find(m => m.model === s.model);
+  const tier = model?.serviceTiers?.find(tier => tier.id === s.serviceTier);
   const speed = tier?.name || (['priority', 'fast'].includes(s.serviceTier || '') ? 'Fast' : s.serviceTier && s.serviceTier !== 'default' ? s.serviceTier : '标准');
-  return `${s.model} · ${s.effort || '默认强度'} · ${modeLabel(s.mode)}` + (runtimeForModel(s.model) === 'codex' ? ' · ' + speed : '');
+  return `${s.model} · ${s.effort || '默认强度'} · ${modeLabel(s.mode, false, catalog.value?.modes)}` + ((model?.supportsServiceTier ?? (runtimeForModel(s.model) === 'codex')) ? ' · ' + speed : '');
 }
 const settingsState = computed(() => {
   if (!current.value) return '请先选择项目';

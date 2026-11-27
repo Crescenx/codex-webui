@@ -21,6 +21,54 @@ test('host clients scope HTTP, attachments and SSE without changing native threa
   } finally { a.dispose(); b.dispose(); if (original) Object.defineProperty(globalThis, 'EventSource', original); else delete (globalThis as { EventSource?: unknown }).EventSource; }
 });
 
+test('remote SSE closes on error, reconnects on demand and retries only for an active restart', t => {
+  const streams: Events[] = [], connections: boolean[] = [];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({}));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  class Events {
+    closed = false;
+    onopen?: () => void;
+    onerror?: () => void;
+    readonly url: string;
+    constructor(url: string) { this.url = url; streams.push(this); }
+    addEventListener() {}
+    close() { this.closed = true; }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'EventSource');
+  Object.defineProperty(globalThis, 'EventSource', { configurable: true, value: Events });
+  const client = createClient('/api/hosts/host-b', { autoReconnect: false });
+  let restarting = false;
+  try {
+    client.reconnect?.();
+    assert.equal(streams.length, 0);
+    client.subscribe(() => {}, online => connections.push(online), () => {}, () => restarting);
+    streams[0].onerror?.();
+    assert.equal(streams[0].closed, true);
+    t.mock.timers.tick(10_000);
+    assert.equal(streams.length, 1);
+    assert.equal(fetch.mock.callCount(), 0);
+    client.reconnect?.();
+    assert.equal(streams[1].url, '/api/hosts/host-b/events');
+    streams[0].onopen?.();
+    streams[1].onopen?.();
+    assert.deepEqual(connections, [false, true]);
+    restarting = true;
+    streams[1].onerror?.();
+    assert.equal(streams[1].closed, true);
+    t.mock.timers.tick(2000);
+    assert.equal(streams.length, 3);
+    streams[2].onerror?.();
+    restarting = false;
+    t.mock.timers.tick(10_000);
+    assert.equal(streams.length, 3);
+    assert.equal(fetch.mock.callCount(), 0);
+  } finally {
+    client.dispose();
+    if (original) Object.defineProperty(globalThis, 'EventSource', original);
+    else Reflect.deleteProperty(globalThis, 'EventSource');
+  }
+});
+
 test('host routes and storage distinguish identical projects, native IDs and drafts', () => {
   const saved = new Map<string, string>();
   const storage = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => { saved.set(key, value); }, removeItem: (key: string) => { saved.delete(key); } };

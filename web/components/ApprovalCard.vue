@@ -13,6 +13,7 @@ async function reply(decision: string, values: Record<string, unknown>) {
   if (store.state.requests[props.request.id]) error.value = store.draft.value?.error || store.state.error || '请求未提交，请核对连接状态后重试。';
 }
 const choices = computed(() => approvalChoices(props.request));
+const subagentLabel = computed(() => [props.request.subagent?.runtimeId, props.request.subagent?.model, props.request.subagent?.workflow?'Workflow':null].filter(Boolean).join(' · '));
 const lasting = computed(() => choices.value.filter(c => c.description));
 const network = computed(() => props.request.params.networkApprovalContext as { host: string; protocol: string } | undefined);
 const question = computed(() => props.request.method === 'item/tool/requestUserInput');
@@ -25,6 +26,7 @@ const submitted = () => elicitation.value ? Object.fromEntries(Object.entries(fo
 </script>
 <template>
   <article class="approval" :class="{ windows: request.windows }">
+    <p v-if="request.subagent" class="approval-subagent">来自子代理：<strong>{{ request.subagent.role || request.subagent.threadId }}</strong><span v-if="subagentLabel" class="subtle"> · {{ subagentLabel }}</span></p>
     <strong>{{ elicitation ? `${request.params.serverName} 需要你的输入` : question ? 'Codex 需要你的输入' : network ? '请求网络访问' : request.windows ? '可能涉及 Windows' : '请求授权' }}</strong>
     <p v-if="!question && !elicitation" class="approval-reason">申请原因：{{ request.params.reason || 'Codex 未提供具体原因，请查看下方操作范围。' }}</p>
     <template v-if="elicitation">

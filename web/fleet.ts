@@ -35,7 +35,7 @@ export function createFleet(storage: StorageIO = viewerWindow().localStorage) {
     localId = snapshot.localId;
     const route = hostRoute(hash, localId);
     for (const info of snapshot.hosts) {
-      const api = createClient(info.local ? '/api' : '/api/hosts/' + encodeURIComponent(info.id));
+      const api = createClient(info.local ? '/api' : '/api/hosts/' + encodeURIComponent(info.id), { autoReconnect: info.local });
       const store = createViewerStore(api, info.local ? storage : hostStorage(storage, info.id), {
         hostName: info.name, remote: !info.local, reloadOnRestart: info.local,
         sessionKey: info.local ? undefined : 'viewer-host:' + info.id + ':restart-drafts', beforeReload: stashDrafts,
@@ -50,6 +50,7 @@ export function createFleet(storage: StorageIO = viewerWindow().localStorage) {
   async function select(hostId: string, threadId?: string) {
     const node = nodes.find(node => node.info.id === hostId); if (!node) return;
     activeId.value = hostId;
+    if (!node.info.local && node.store.state.connection === '已离线') node.store.reconnect();
     if (threadId) await node.store.selectThread(threadId);
   }
   function route() {
@@ -63,7 +64,9 @@ export function createFleet(storage: StorageIO = viewerWindow().localStorage) {
     return select(target.hostId, target.threadId);
   }
   function dispose() { disposed = true; client.dispose(); for (const node of nodes) { node.store.dispose(); node.memory.clear(); } }
-  return { nodes, activeId, active, loading, error, start, select, route, follow, dispose, stashDrafts };
+  return { nodes, activeId, active, loading, error, start, select, route, follow, dispose, stashDrafts,
+    reconnect: (hostId: string) => nodes.find(node => node.info.id === hostId)?.store.reconnect(),
+  };
 }
 export type Fleet = ReturnType<typeof createFleet>;
 export type FleetNavigation = Fleet & { newTask: (hostId: string, path?: string) => void; rename: (hostId: string, threadId: string) => void };

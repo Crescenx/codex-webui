@@ -1,11 +1,12 @@
 import type { Thread, Item } from './protocol.ts';
+import type { RuntimeId } from './runtime.ts';
 
 export function agentParent(t: Thread): string | undefined {
   const source = typeof t.source === 'object' ? t.source.subAgent as { thread_spawn?: { parent_thread_id?: string } } | undefined : undefined;
   return t.parentThreadId || source?.thread_spawn?.parent_thread_id;
 }
 
-export type AgentNode = { id: string; parentId: string; depth: number; name: string; task: string; summary: string; state: string; label: string };
+export type AgentNode = { id: string; parentId: string; depth: number; name: string; task: string; summary: string; state: string; label: string; runtimeId?: RuntimeId; model?: string; workflow?: boolean };
 const labels: Record<string, string> = { pendingInit: '准备中', running: '执行中', waiting: '等待输入', completed: '已完成', interrupted: '已中断', errored: '失败', shutdown: '已关闭', notFound: '不可用', idle: '空闲', unknown: '状态未知' };
 export function agentTree(root: Thread, threads: Thread[], waiting: Set<string> = new Set()): AgentNode[] {
   const records = new Map(threads.map(t => [t.id, t])); records.set(root.id, root);
@@ -38,9 +39,9 @@ export function agentTree(root: Thread, threads: Thread[], waiting: Set<string> 
         else if (t?.status?.type === 'idle' && (!reported || state === 'running' || state === 'pendingInit')) state = 'idle';
         else if (t?.status?.type === 'notLoaded' && state === 'running') state = 'unknown';
       }
-      if (t?.agentState && state !== 'waiting') state = t.agentState;
+      if (t?.agentState && state !== 'waiting' && (t.agentState === 'shutdown' || t?.status?.type !== 'active')) state = t.agentState;
       const answer = t?.turns?.flatMap(v => v.items).findLast(i => i.type === 'agentMessage' && i.text)?.text;
-      result.push({ id, parentId, depth, name: t?.agentNickname || t?.name || t?.agentRole || id, task: t?.hybrid?.agent?.task || tasks.get(id) || t?.preview || '', summary: answer || reported?.message || '', state, label: labels[state] || labels.unknown! });
+      result.push({ id, parentId, depth, name: t?.agentNickname || t?.name || t?.agentRole || id, task: t?.agentTask || t?.hybrid?.agent?.task || tasks.get(id) || t?.preview || '', summary: answer || reported?.message || '', state, label: labels[state] || labels.unknown!, runtimeId: t?.runtimeId, model: t?.settings?.model || t?.model, workflow: !!t?.agentWorkflow });
       append(id, depth + 1);
     }
   }

@@ -7,8 +7,7 @@ import type { Socket } from 'node:net';
 import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
 
-test('automatic peer reconnects and socket failures cannot expire an existing browser session across 72 seconds', async ({ page, context }, info) => {
-  test.setTimeout(120_000);
+test('offline peers stay idle and reconnect from the sidebar without consuming browser sessions', async ({ page, context }, info) => {
   const dir = await mkdtemp('/tmp/viewer-peer-session-ui-'), project = dir + '/project';
   await Promise.all([mkdir(project), mkdir(dir + '/a'), mkdir(dir + '/b')]);
   await writeFile(dir + '/b/hosts.json', JSON.stringify({ id: 'host-b', name: 'Computer B', peers: [] }));
@@ -16,10 +15,10 @@ test('automatic peer reconnects and socket failures cannot expire an existing br
   const staticDir = process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined;
   const remote = await serve({ roots: [project], dataDir: dir + '/b', runtimeDir: dir + '/run-b', port: 0, adapter: makeAdapter(), staticDir });
   const sockets = new Set<Socket>();
-  let started = 0, reconnects = 0, missingMetadata = 0, socketErrors = 0, peerBootstrapGETs = 0;
+  let online = false, reconnects = 0, missingMetadata = 0, socketErrors = 0, peerBootstrapGETs = 0;
   const proxy = createServer((req, res) => {
     if (req.url?.startsWith('/?token=')) peerBootstrapGETs++;
-    if (req.url === '/api/host' && performance.now() - started < 66_000) {
+    if (req.url === '/api/host' && !online) {
       missingMetadata++;
       if (missingMetadata % 6 === 0) { socketErrors++; req.socket.destroy(); return; }
       res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'old peer has no metadata endpoint yet' })); return;
@@ -42,31 +41,43 @@ test('automatic peer reconnects and socket failures cannot expire an existing br
     const cookieName = 'viewer_' + new URL(remote.origin).port;
     const originalCookie = (await context.cookies(remote.origin)).find(cookie => cookie.name === cookieName)!.value;
     await writeFile(dir + '/a/hosts.json', JSON.stringify({ id: 'host-a', name: 'Computer A', peers: [{ id: 'host-b', name: 'Computer B', ssh: 'test-host-b', port: Number(new URL(remote.origin).port), runtimeDir: dir + '/run-b' }] }));
-    started = performance.now();
     local = await serve({ roots: [project], dataDir: dir + '/a', runtimeDir: dir + '/run-a', port: 0, adapter: makeAdapter(), staticDir,
       hostTransport: async () => {
         reconnects++;
         return { origin: proxyOrigin, credentials: async () => JSON.parse(await readFile(dir + '/run-b/peer.json', 'utf8')), close() {} };
       },
     });
-    const controller = await context.newPage(); await controller.goto(local.launchUrl);
-    let browserProbes = 0;
-    while (performance.now() - started < 72_000) {
-      const response = await page.request.get(remote.origin + '/api/watchdogs');
-      expect(response.status()).toBe(200); browserProbes++;
-      await expect(page.locator('#connection')).toHaveText('已连接');
-      await expect(page.locator('#prompt')).toHaveValue('original browser draft survives peer reconnects');
-      await delay(Math.min(2_000, Math.max(0, 72_000 - (performance.now() - started))));
+    const controller = await context.newPage();
+    let eventRequests = 0;
+    controller.on('request', req => { if (req.url().endsWith('/api/hosts/host-b/events')) eventRequests++; });
+    await controller.goto(local.launchUrl);
+    const reconnect = controller.getByRole('button', { name: '重连 Computer B' });
+    await expect(reconnect).toBeVisible();
+    const initialConnections = reconnects;
+    await delay(4200);
+    expect(eventRequests).toBe(1); expect(reconnects).toBe(initialConnections);
+    const remoteWatchdogs = local.origin + '/api/hosts/host-b/watchdogs';
+    for (let i = 0; i < 36; i++) {
+      const response = await controller.request.get(remoteWatchdogs);
+      expect(response.status()).toBe(503);
+      await response.dispose();
     }
-    const remoteReadStatus = (await controller.request.get(local.origin + '/api/hosts/host-b/watchdogs')).status();
+    online = true;
+    await reconnect.click();
+    await expect(controller.locator('.project[data-host-id="host-b"] .thread')).toHaveCount(1);
+    await expect(reconnect).toHaveCount(0);
+    expect(eventRequests).toBe(2);
+    const remoteReadStatus = (await controller.request.get(remoteWatchdogs)).status();
     const hosts = await (await controller.request.get(local.origin + '/api/hosts')).json();
     const originalCookieSurvived = (await context.cookies(remote.origin)).find(cookie => cookie.name === cookieName)!.value === originalCookie;
-    await writeFile(info.outputPath('peer-session-reconnect.json'), JSON.stringify({ elapsedMs: performance.now() - started, reconnects, missingMetadata, socketErrors, browserProbes, peerBootstrapGETs, originalCookieSurvived, remoteReadStatus, hosts }, null, 2));
+    await writeFile(info.outputPath('peer-session-reconnect.json'), JSON.stringify({ initialConnections, reconnects, missingMetadata, socketErrors, eventRequests, peerBootstrapGETs, originalCookieSurvived, remoteReadStatus, hosts }, null, 2));
     expect(remoteReadStatus).toBe(200);
-    await expect(controller.locator('.project[data-host-id="host-b"] .thread')).toHaveCount(1);
-    expect(reconnects).toBeGreaterThanOrEqual(32); expect(missingMetadata).toBeGreaterThanOrEqual(32); expect(socketErrors).toBeGreaterThanOrEqual(5);
+    expect(missingMetadata).toBe(initialConnections + 36); expect(socketErrors).toBe(6);
     expect(peerBootstrapGETs).toBe(0);
     expect(originalCookieSurvived).toBe(true);
+    expect((await page.request.get(remote.origin + '/api/watchdogs')).status()).toBe(200);
+    await expect(page.locator('#connection')).toHaveText('已连接');
+    await expect(page.locator('#prompt')).toHaveValue('original browser draft survives peer reconnects');
     await controller.close();
   } finally {
     await local?.stop(); for (const socket of sockets) socket.destroy();

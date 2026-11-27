@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import DefaultPermissions from './DefaultPermissions.vue';
+import DefaultModelPolicy from './DefaultModelPolicy.vue';
 import DeleteThreadDialog from './DeleteThreadDialog.vue';
 import { threadTitle, useViewer } from '../store.ts';
 import { fleetKey } from '../fleet.ts';
@@ -10,6 +11,7 @@ const emit = defineEmits<{ new: [path?: string]; selected: []; collapse: []; fin
 const deletion=ref<InstanceType<typeof DeleteThreadDialog>>();
 const store = useViewer(), fleet = inject(fleetKey, undefined), { threads } = store;
 const nodes = computed(() => fleet?.nodes || [{ info: { id: 'local', name: '', local: true }, store }]);
+const offlineHosts = computed(() => nodes.value.filter(node => !node.info.local && node.store.state.connection === '已离线'));
 const newHost = ref(fleet?.activeId.value || 'local');
 function newTask(path?: string, hostId = newHost.value) { if (fleet) fleet.newTask(hostId, path); else emit('new', path); }
 function rename(hostId: string, id: string) { if (fleet) fleet.rename(hostId, id); else emit('rename', id); }
@@ -49,13 +51,13 @@ function sessions(g: (typeof groups.value)[number]) {
   return selected && !recent.some(t => t.id === selected.id) ? [...recent, selected] : recent;
 }
 function shownCount() { return visibleGroups.value.reduce((count, g) => count + sessions(g).length, 0); }
-async function loadMore() {
+async function loadMore(automatic = false) {
   if (loading.value) return;
   const own = ++generation, root = scope.value, search = query.value, before = shownCount();
   loading.value = true;
   try {
     do {
-      const ready = paginationReady.value;
+      const ready = paginationReady.value.filter(owner => !automatic || !owner.remote || owner.state.connection === '已连接');
       if (!ready.length) break;
       await Promise.all(ready.map(owner => owner.loadThreads(true)));
       await nextTick();
@@ -72,7 +74,7 @@ function checkOuter() {
   if (!el || !sentinel || !el.clientHeight || query.value || autoBlocked.value || paginationError.value) return;
   // Short lists have explicit buttons. Capped/collapsed projects must not drain history.
   if (el.scrollHeight <= el.clientHeight + 1 && threads.value.length) return;
-  if (sentinel.getBoundingClientRect().top < el.getBoundingClientRect().bottom + 80) void loadMore();
+  if (sentinel.getBoundingClientRect().top < el.getBoundingClientRect().bottom + 80) void loadMore(true);
 }
 function toggleProject(g: (typeof groups.value)[number]) { generation++; g.owner.toggleProject(g.root); }
 watch([scope, query], async ([root, search], [oldRoot, oldSearch]) => {
@@ -95,7 +97,11 @@ async function notifications() { if ('Notification' in window) store.toast(await
   <aside id="sidebar" class="sidebar" :class="{'flat-sessions':flat}" :aria-label="flat?'会话':'项目与会话'">
     <div class="brand"><img class="brand-mark" :src="logo" alt="" width="36" height="36"><span>{{flat?title||'Vault Assistant':'Codex'}} <small v-if="!flat">VIEWER</small></span><button id="sidebar-collapse" class="quiet" aria-label="收起侧栏" title="收起侧栏" @click="emit('collapse')">⇤</button></div>
     <button id="new" class="new-thread" :disabled="busy || store.state.restarting || store.state.restartPending" @click="newTask()">＋ {{flat?'新对话':'新任务'}}</button>
-    <template v-if="nodes.length > 1"><label class="sr-only" for="host-select">新任务执行电脑</label><select id="host-select" v-model="newHost" aria-label="新任务执行电脑"><option v-for="node in nodes" :key="node.info.id" :value="node.info.id">{{ node.info.name }} · {{ node.store.state.connection }}</option></select></template>
+    <div v-if="nodes.length > 1" class="host-controls">
+      <label class="sr-only" for="host-select">新任务执行电脑</label>
+      <select id="host-select" v-model="newHost" aria-label="新任务执行电脑"><option v-for="node in nodes" :key="node.info.id" :value="node.info.id">{{ node.info.name }} · {{ node.store.state.connection }}</option></select>
+      <button v-for="node in offlineHosts" :key="node.info.id" type="button" class="quiet host-reconnect" @click="fleet?.reconnect(node.info.id)">重连 {{ node.info.name }}</button>
+    </div>
     <label class="sr-only" for="search">搜索任务</label><input id="search" v-model="query" type="search" :placeholder="flat?'搜索会话标题…':'搜索已加载任务…'">
     <button type="button" class="quiet conversation-find" :disabled="!store.current.value" @click="emit('find')">查找对话</button>
     <div id="sidebar-conversation-search"></div>
@@ -121,8 +127,14 @@ async function notifications() { if ('Notification' in window) store.toast(await
         <button id="more" class="quiet" :hidden="!moreAvailable" :disabled="loading || !paginationReady.length" @click="loadMore()">{{ loading || paginationOwners.some(owner => owner.state.moreLoading) ? '加载中…' : paginationError ? '重试加载' : flat || scope ? '加载更早会话' : '加载更多项目与会话' }}</button>
       </div>
     </nav>
-    <footer><span id="connection" role="status">{{ store.state.connection }}</span><details v-if="!flat" class="sidebar-more"><summary>更多操作</summary><div><DefaultPermissions v-if="!embedded"/><button id="refresh" class="quiet" @click="store.resync()">刷新会话</button><button id="notifications" class="quiet" @click="notifications">开启通知</button><button v-if="!embedded" id="restart-backend" class="quiet" :disabled="store.state.restarting || store.state.restartPending" :title="`重启 ${store.hostName || '本机'} 的 Viewer 和 Codex；运行中的任务须先结束`" @click="store.restartBackend()">{{ store.state.restarting || store.state.restartPending ? '正在重启…' : nodes.length > 1 ? '重启 ' + store.hostName + ' 后端' : '重启整个后端' }}</button></div></details></footer>
+    <footer><span id="connection" role="status">{{ store.state.connection }}</span><details v-if="!flat" class="sidebar-more"><summary>更多操作</summary><div><DefaultPermissions v-if="!embedded"/><DefaultModelPolicy v-if="!embedded"/><button id="refresh" class="quiet" @click="store.resync()">刷新会话</button><button id="notifications" class="quiet" @click="notifications">开启通知</button><button v-if="!embedded" id="restart-backend" class="quiet" :disabled="store.state.restarting || store.state.restartPending" :title="`重启 ${store.hostName || '本机'} 的 Viewer 和 Codex；运行中的任务须先结束`" @click="store.restartBackend()">{{ store.state.restarting || store.state.restartPending ? '正在重启…' : nodes.length > 1 ? '重启 ' + store.hostName + ' 后端' : '重启整个后端' }}</button></div></details></footer>
     <slot />
     <DeleteThreadDialog ref="deletion"/>
   </aside>
 </template>
+
+<style scoped>
+.host-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+#host-select { flex: 1 1 auto; min-width: 0; }
+.host-reconnect { max-width: 100%; overflow-wrap: anywhere; }
+</style>

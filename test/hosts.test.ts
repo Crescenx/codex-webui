@@ -3,7 +3,7 @@ import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
-import type { IncomingMessage } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,14 +28,13 @@ async function pair(t: TestContext, restart?: (state: string) => Promise<void>) 
   const self = await loadHosts(dir + '/b-data');
   await mkdir(dir + '/a-data');
   await writeFile(dir + '/a-data/hosts.json', JSON.stringify({ id: 'host-a', name: 'Computer A', peers: [{ id: self.id, name: 'Computer B', ssh: 'computer-b', port: Number(new URL(remote.origin).port), runtimeDir: dir + '/b-run' }] }));
-  let connections = 0, disconnected: (() => void) | undefined, connected: () => void = () => {};
-  const reconnected = new Promise<void>(resolve => { connected = resolve; });
-  const transport: HostTransport = async () => { connections++; if (connections > 1) connected(); return { origin: remote.origin, credentials: async () => peerCredentialsFrom(JSON.parse(await readFile(dir + '/b-run/peer.json', 'utf8'))), close() {}, onClose(callback) { disconnected = callback; } }; };
+  let connections = 0, disconnected: (() => void) | undefined;
+  const transport: HostTransport = async () => { connections++; return { origin: remote.origin, credentials: async () => peerCredentialsFrom(JSON.parse(await readFile(dir + '/b-run/peer.json', 'utf8'))), close() {}, onClose(callback) { disconnected = callback; } }; };
   const local = await serve({ roots: [dir], dataDir: dir + '/a-data', runtimeDir: dir + '/a-run', port: 0, adapter: fake(), hostTransport: transport, restart });
   const cookie = await login(local.launchUrl);
   t.after(async () => { await local.stop(); await remote.stop(); await rm(dir, { recursive: true, force: true }); });
   const call = (route: string, data?: unknown, headers?: Record<string, string>) => fetch(local.origin + route, { method: data === undefined ? 'GET' : 'POST', headers: { cookie, origin: local.origin, 'content-type': 'application/json', ...headers }, ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
-  return { dir, local, remote, remoteCodex, cookie, remoteCookie, peer: self.id, call, connections: () => connections, disconnect: () => disconnected?.(), reconnected, prefix: '/api/hosts/' + self.id };
+  return { dir, local, remote, remoteCodex, cookie, remoteCookie, peer: self.id, call, connections: () => connections, disconnect: () => disconnected?.(), prefix: '/api/hosts/' + self.id };
 }
 
 test('host identity persists; peer configuration and proxy path validation reject ambiguous targets', async () => {
@@ -153,14 +152,23 @@ test('an upstream disconnect after accepting a write never replays it', async t 
   assert.equal(((await original('thread/list')).data as unknown[]).length, 1);
 });
 
-test('a disconnected peer reconnects automatically without replaying requests', { timeout: 10000 }, async t => {
+test('a disconnected peer stays offline until accessed and never replays requests', async t => {
   const p = await pair(t);
+  let reads = 0;
+  p.remote.server.on('request', req => { if (req.method === 'GET' && req.url === '/api/threads') reads++; });
   assert.equal((await p.call(p.prefix + '/threads')).status, 200);
+  assert.equal(p.connections(), 1);
   p.disconnect();
-  assert.equal((await (await p.call('/api/hosts')).json()).hosts.find((h: { local: boolean }) => !h.local).online, false);
-  await p.reconnected;
+  await delay(2200);
+  const { hosts } = await (await p.call('/api/hosts')).json() as HostsSnapshot;
+  const peer = hosts.find(h => h.id === p.peer);
+  assert.equal(peer?.online, false);
+  assert.equal(peer?.error, '远端连接不可用；请检查 SSH、Viewer 服务与机器身份');
+  assert.equal(p.connections(), 1);
+  assert.equal(reads, 1);
   assert.equal((await p.call(p.prefix + '/threads')).status, 200);
   assert.equal(p.connections(), 2);
+  assert.equal(reads, 2);
 });
 
 test('repeated peer reconnects never consume or evict browser sessions', async t => {
@@ -195,7 +203,7 @@ test('failed peer metadata and missing private credentials never fall back to br
   assert.equal(browserLogins, 0); assert.equal(peerCookies, 0);
 });
 
-test('a remote SSE stream permits local restart, while an in-flight remote write blocks it', async t => {
+test('remote SSE and a slow failing watchdog read permit local restart, while an in-flight write blocks it', async t => {
   let restarted = false;
   const p = await pair(t, async () => { restarted = true; });
   const response = await p.call(p.prefix + '/events'), reader = response.body!.getReader();
@@ -205,14 +213,32 @@ test('a remote SSE stream permits local restart, while an in-flight remote write
   const held = new Promise<void>(resolve => { release = resolve; });
   const original = p.remote.adapter.call.bind(p.remote.adapter);
   p.remote.adapter.call = async (method, params) => { if (method === 'thread/start') { accepted(); await held; } return original(method, params); };
-  const write = p.call(p.prefix + '/threads', { cwd: p.dir });
-  await reached;
-  assert.equal((await p.call('/api/restart', {})).status, 409);
-  release(); assert.equal((await write).status, 200);
-  const restart = await p.call('/api/restart', {});
-  assert.equal(restart.status, 202, await restart.clone().text());
-  await delay(5); assert.equal(restarted, true);
-  await reader.cancel();
+  const [handler] = p.remote.server.listeners('request') as ((req: IncomingMessage, res: ServerResponse) => void)[];
+  let acceptRead!: () => void, releaseRead!: () => void;
+  const readReached = new Promise<void>(resolve => { acceptRead = resolve; });
+  const readHeld = new Promise<void>(resolve => { releaseRead = resolve; });
+  p.remote.server.removeListener('request', handler);
+  p.remote.server.on('request', (req, res) => {
+    if (req.method !== 'GET' || req.url !== '/api/watchdogs') { handler.call(p.remote.server, req, res); return; }
+    acceptRead();
+    void readHeld.then(() => { res.writeHead(503); res.end(); });
+  });
+  const read = p.call(p.prefix + '/watchdogs');
+  try {
+    await readReached;
+    const write = p.call(p.prefix + '/threads', { cwd: p.dir });
+    await reached;
+    const blocked = await p.call('/api/restart', {});
+    assert.equal(blocked.status, 409);
+    const { error } = await blocked.json();
+    assert.ok(error.startsWith('仍有请求、审批或检查未结束（写请求(1)'));
+    assert.ok(error.includes(`POST ${p.prefix}/threads`));
+    release(); assert.equal((await write).status, 200);
+    const restart = await p.call('/api/restart', {});
+    assert.equal(restart.status, 202, await restart.clone().text());
+    await delay(5); assert.equal(restarted, true);
+  } finally { release(); releaseRead(); await reader.cancel(); }
+  assert.equal((await read).status, 503);
 });
 
 test('identity mismatches block dispatch; protocol incompatibility and rotated node tokens never use browser authentication', async t => {

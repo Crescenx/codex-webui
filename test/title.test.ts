@@ -15,6 +15,8 @@ test('title generation is isolated, ephemeral, bounded and validates model outpu
         assert.equal(params.ephemeral, true); assert.equal(params.sandbox, 'read-only');
         assert.equal(params.approvalPolicy, 'never'); assert.equal(params.model, 'mock');
         assert.equal((params.config as Record<string, unknown>)['features.shell_tool'], false);
+        assert.equal((params.config as Record<string, unknown>)['features.multi_agent'], false);
+        assert.equal((params.config as Record<string, unknown>)['features.multi_agent_v2'], false);
         assert.notEqual(params.cwd, process.cwd());
       }
       if (method === 'turn/start') {

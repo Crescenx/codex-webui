@@ -1,14 +1,68 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
 import { object, string } from '../shared/protocol.ts';
 import type { Obj } from '../shared/protocol.ts';
 import { waitForProxy } from './proxy-ready.ts';
 
+/** Split NDJSON strictly on ASCII LF (0x0A); unlike node:readline, U+2028/U+2029 stay intact inside JSON strings. */
+export function onJsonLines(stream: Readable, onLine: (line: string) => void) {
+  let parts: Buffer[] = [];
+  const flush = (tail?: Buffer) => {
+    if (tail && tail.length) parts.push(tail);
+    if (!parts.length) return;
+    let line = Buffer.concat(parts).toString('utf8');
+    parts = [];
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    onLine(line);
+  };
+  stream.on('data', (chunk: Buffer | string) => {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    let start = 0;
+    while (start < buf.length) {
+      const nl = buf.indexOf(0x0a, start);
+      if (nl < 0) {
+        parts.push(start === 0 ? buf : buf.subarray(start));
+        break;
+      }
+      flush(nl > start ? buf.subarray(start, nl) : undefined);
+      start = nl + 1;
+    }
+  });
+  stream.on('end', () => flush());
+}
+
+export async function* readJsonLines(stream: Readable): AsyncGenerator<string> {
+  let parts: Buffer[] = [];
+  for await (const raw of stream) {
+    const buf = typeof raw === 'string' ? Buffer.from(raw, 'utf8') : (raw as Buffer);
+    let start = 0;
+    while (start < buf.length) {
+      const nl = buf.indexOf(0x0a, start);
+      if (nl < 0) {
+        parts.push(start === 0 ? buf : buf.subarray(start));
+        break;
+      }
+      if (nl > start) parts.push(buf.subarray(start, nl));
+      let line = parts.length ? Buffer.concat(parts).toString('utf8') : '';
+      parts = [];
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      yield line;
+      start = nl + 1;
+    }
+  }
+  if (parts.length) {
+    let line = Buffer.concat(parts).toString('utf8');
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    yield line;
+  }
+}
+
 export class AppServer extends EventEmitter {
   child?: ChildProcessWithoutNullStreams;
   viewerImageRefs=false;
+  mediaInputTypes: string[] = [];
   private next = 0;
   private pending = new Map<number, { resolve: (v: Obj) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private starting?: Promise<void>;
@@ -45,8 +99,8 @@ export class AppServer extends EventEmitter {
       cwd: this.options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false,
     });
     this.child = child;
-    createInterface({input:child.stdout,crlfDelay:Infinity}).on('line',line=>{
-      if(this.child===child && line.trim())this.receive(line);
+    onJsonLines(child.stdout, line => {
+      if (this.child === child && line.trim()) this.receive(line);
     });
     // Drain diagnostics without persisting or forwarding native stderr.
     child.stderr.resume();
@@ -61,6 +115,7 @@ export class AppServer extends EventEmitter {
     child.once('exit', () => failed(new Error('Codex process exited; previous actions will not be replayed')));
     const handshake=await this.raw('initialize', { clientInfo: { name: 'codex_viewer', title: 'Codex Viewer', version: '0.2.0' }, capabilities: { experimentalApi: true, optOutNotificationMethods: ['native/event'] } });
     this.viewerImageRefs=handshake.viewerImageRefs===true;
+    this.mediaInputTypes = Array.isArray(handshake.mediaInputTypes) ? handshake.mediaInputTypes.filter((v): v is string => typeof v === 'string') : [];
     this.send({ method: 'initialized' });
     this.emit('online');
   }
@@ -73,8 +128,10 @@ export class AppServer extends EventEmitter {
       } else if (typeof m.id === 'number') {
         const p = this.pending.get(m.id); if (!p) return;
         clearTimeout(p.timer); this.pending.delete(m.id);
-        if (m.error) p.reject(Object.assign(new Error(string(object(m.error).message)), { codexRejected: true }));
-        else p.resolve(object(m.result ?? {}));
+        if (m.error) {
+          const error = object(m.error);
+          p.reject(Object.assign(new Error(string(error.message)), { codexRejected: true, rpcCode: error.code, rpcData: error.data }));
+        } else p.resolve(object(m.result ?? {}));
       }
     } catch { this.emit('protocolError'); this.child?.kill(); }
   }

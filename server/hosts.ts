@@ -96,7 +96,6 @@ class Peer {
   connection?: HostConnection;
   private credentials?: PeerCredentials;
   private opening?: Promise<void>;
-  private retry?: NodeJS.Timeout;
   private controller = new AbortController();
   private stopped = false;
   private requests = new Set<ClientRequest>();
@@ -122,7 +121,6 @@ class Peer {
     if (this.stopped) throw new HttpError(503, '连接已关闭');
     if (this.info.online && this.connection && this.credentials) return;
     if (this.opening) return this.opening;
-    clearTimeout(this.retry); this.retry = undefined;
     this.opening = this.open().catch(() => {
       this.failed(); throw new HttpError(503, this.info.error!);
     }).finally(() => { this.opening = undefined; });
@@ -143,7 +141,6 @@ class Peer {
     if (expected && this.connection !== expected) return;
     this.info = { ...this.info, online: false, error: '远端连接不可用；请检查 SSH、Viewer 服务与机器身份' };
     const connection = this.connection; this.connection = undefined; this.credentials = undefined; connection?.close();
-    if (!this.stopped && !this.retry) this.retry = setTimeout(() => { this.retry = undefined; void this.ready().catch(() => {}); }, 2000).unref();
   }
   async proxy(req: IncomingMessage, res: ServerResponse, target: string) {
     const write = !['GET', 'HEAD'].includes(req.method || 'GET');
@@ -190,7 +187,7 @@ class Peer {
     });
   }
   stop() {
-    this.stopped = true; clearTimeout(this.retry); this.retry = undefined;
+    this.stopped = true;
     this.controller.abort(); this.connection?.close();
     for (const req of this.requests) req.destroy(); this.requests.clear();
   }
