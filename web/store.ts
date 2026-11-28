@@ -6,7 +6,7 @@ import type { GoalUpdate, Item, NewThreadOptions, PendingRequest, Settings, Skil
 import { createClient } from './api.ts';
 import type { PermissionSettings, Attachment, Catalog, Directories, Preview, Snapshot, Update } from './api.ts';
 import type { Watchdog, WatchdogConfig, WatchdogRun } from '../shared/watchdogs.ts';
-import { agentParent, agentTree, mergeAgentHistory } from '../shared/agents.ts';
+import { agentParent, agentTree, latestAgentAnswer, mergeAgentHistory } from '../shared/agents.ts';
 import type { Obj } from '../shared/protocol.ts';
 import type { ConversationReference, ReferenceData, ReferencePosition } from '../shared/references.ts';
 import { runtimeOf, runtimeName, runtimeForModel } from '../shared/runtime.ts';
@@ -21,6 +21,10 @@ type ReloadDraft = Pick<Draft, 'text' | 'attachments' | 'skills' | 'references' 
 const reloadKey = 'viewer-restart-drafts-v1';
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 const uncertainOutcome = (error: unknown) => /timed out|中断尚未确认|结果未知/i.test(message(error));
+const streamingMethods = new Set([
+  'turn/started', 'item/started', 'item/completed', 'item/agentMessage/delta',
+  'item/reasoning/summaryTextDelta', 'item/reasoning/textDelta', 'item/commandExecution/outputDelta',
+]);
 const questionPrefix = (item: DeepReadonly<Pick<Item, 'questions'>>) => '回答 Codex 提问：\n' + (item.questions || []).map((q, i) => `${i + 1}. ${q.title}`).join('\n') + '\n\n';
 
 export function createViewerStore(client = createClient(), storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = viewerWindow().localStorage, options: { reloadOnRestart?: boolean; sessionKey?: string; beforeReload?: () => void; hostName?: string; remote?: boolean } = {}) {
@@ -48,6 +52,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   let agentTimer: ReturnType<typeof setInterval> | undefined;
   const reads = new Map<string, AbortController>();
   const snapshots = new Map<string, number>();
+  const agentHydrated = new Set<string>();
+  const liveStreamAt = new Map<string, number>();
   const syncing = new Map<string, Update[]>();
   const notified = new Set<string>();
   const uploadQueue: { threadId: string; task: UploadTask; resolve: () => void }[] = [];
@@ -124,7 +130,14 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     return !contextBlocked.value && !settingsUnavailable;
   });
   const archived=new Set<string>();
-  function removeThread(id:string){archived.add(id);reads.get('open:'+id)?.abort();state.ids=state.ids.filter(v=>v!==id);delete state.entities[id];if(state.currentId===id){++selectionGeneration;targetId='';state.currentId='';state.hydrating=false;}}
+  function removeThread(id:string){
+    archived.add(id); liveStreamAt.delete(id);
+    if (state.selectedAgentId === id || state.currentId === id) selectAgent('');
+    reads.get('open:'+id)?.abort(); reads.delete('open:'+id); syncing.delete(id);
+    snapshots.delete(id); agentHydrated.delete(id);
+    state.ids=state.ids.filter(v=>v!==id); delete state.entities[id]; delete state.revisions[id]; delete state.drafts[id];
+    if(state.currentId===id){++selectionGeneration;targetId='';state.currentId='';state.hydrating=false;}
+  }
   async function archiveThread(id:string){await client.request(`/threads/${encodeURIComponent(id)}/archive`,{});if(!alive)return;removeThread(id);toast('已删除会话');}
   function report(e: unknown, id?: string) {
     if (!alive || (e instanceof Error && e.name === 'AbortError')) return;
@@ -236,6 +249,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
         const result = await client.request<{ data: Thread[] }>(`/threads/${encodeURIComponent(rootId)}/subagents`, undefined, job.signal);
         if (!job.valid() || state.currentId !== rootId) return;
         for (const t of result.data) {
+          if (archived.has(t.id)) continue;
           const live = state.entities[t.id];
           if (!live) state.entities[t.id] = t;
           else { mergeThreadMetadata(live, t); if (revisions[t.id] === state.revisions[t.id]) live.status = t.status; }
@@ -245,8 +259,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       finally { if (job.valid() && state.currentId === rootId) state.agentsLoading = false; }
     }, changed);
   }
-  async function loadAgent(id = state.selectedAgentId) {
-    if (!alive || !id || state.restarting) return;
+  async function loadAgent(id = state.selectedAgentId, changed = false) {
+    if (!alive || !id || archived.has(id) || state.restarting) return;
     return refresh('agent:' + id, async () => {
       const job = begin('agent'), rootId = state.currentId, revision = state.revisions[id];
       state.agentLoading = true;
@@ -260,22 +274,34 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
           for (const r of result.requests) state.requests[r.id]=r;
         }
         snapshots.set(id, result.seq);
+        agentHydrated.add(id);
         state.revisions[id] = (state.revisions[id] || 0) + 1;
         state.agentError = '';
       } catch (e) { if (job.valid() && state.selectedAgentId === id) state.agentError = message(e); }
       finally { if (job.valid()) state.agentLoading = false; }
-    });
+    }, changed);
+  }
+  function pruneIdleSubagentHistory(keepId = state.selectedAgentId) {
+    for (const t of Object.values(state.entities)) {
+      if (t.id === keepId || !agentParent(t) || !t.turns?.length || t.status?.type === 'active' || t.turns.at(-1)?.status === 'inProgress') continue;
+      if (!t.preview) t.preview = latestAgentAnswer(t.turns) || t.preview;
+      t.turns = undefined;
+      snapshots.delete(t.id);
+      agentHydrated.delete(t.id);
+      liveStreamAt.delete(t.id);
+    }
   }
   function selectAgent(id: string) {
-    if (!alive || (id && !agents.value.some(a => a.id === id))) return;
+    if (!alive || (id && (archived.has(id) || !agents.value.some(a => a.id === id)))) return;
     refreshes.delete('agent:' + state.selectedAgentId);
     reads.get('agent')?.abort(); state.selectedAgentId = id; state.agentError = ''; state.agentLoading = false;
+    pruneIdleSubagentHistory();
     if (id) void loadAgent(id);
   }
   function setAgentsVisible(visible: boolean) {
     state.agentsVisible = visible;
     if (visible) { void loadSubagents(); void loadAgent(); }
-    else { reads.get('agents')?.abort(); reads.get('agent')?.abort(); refreshes.delete('agents:' + state.currentId); refreshes.delete('agent:' + state.selectedAgentId); state.agentsLoading = false; state.agentLoading = false; }
+    else { reads.get('agents')?.abort(); reads.get('agent')?.abort(); refreshes.delete('agents:' + state.currentId); refreshes.delete('agent:' + state.selectedAgentId); state.agentsLoading = false; state.agentLoading = false; pruneIdleSubagentHistory(); }
   }
   async function stopSubagents() {
     const id = state.currentId;
@@ -292,10 +318,15 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   function refreshAgents() {
     if (!state.agentsVisible || state.restarting || state.connection !== '已连接' || (typeof document !== 'undefined' && viewerDocument().hidden)) return;
-    if (current.value?.status?.type === 'active' || selectedAgent.value?.turns?.at(-1)?.status === 'inProgress' || agents.value.some(a => ['running', 'pendingInit', 'waiting'].includes(a.state))) {
+    const agent = selectedAgent.value;
+    const turnRunning = agent?.turns?.at(-1)?.status === 'inProgress';
+    if (current.value?.status?.type === 'active' || turnRunning || agents.value.some(a => ['running', 'pendingInit', 'waiting'].includes(a.state))) {
       void loadSubagents();
-      if (selectedAgent.value?.status?.type === 'active' || selectedAgent.value?.turns?.at(-1)?.status === 'inProgress') void loadAgent();
     }
+    if (!state.selectedAgentId) return;
+    const lastStream = liveStreamAt.get(state.selectedAgentId);
+    const needsInitialRead = !agent?.turns?.length && !agentHydrated.has(state.selectedAgentId);
+    if (needsInitialRead || ((turnRunning || agent?.status?.type === 'active') && (lastStream === undefined || Date.now() - lastStream >= 6000))) void loadAgent();
   }
   function refreshUsage() {
     if (options.remote && state.connection !== '已连接') return;
@@ -356,7 +387,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   function apply(n: Update, scope?: string) {
     const id = scope || (typeof n.params.threadId === 'string' ? n.params.threadId : undefined);
-    if (id && n.seq !== undefined && n.seq <= (snapshots.get(id) ?? -1)) return;
+    if (id && (archived.has(id) || (n.seq !== undefined && n.seq <= (snapshots.get(id) ?? -1)))) return;
+    if (id && n.method === 'turn/started') agentHydrated.delete(id);
     if ((n.method === 'viewer/hybridChanged'||n.method==='viewer/hybridMetadata') && id && n.params.thread) {
       const thread=n.params.thread as Thread;
       resetRuntimeDraft(id,thread);
@@ -385,6 +417,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (id && state.entities[id]) {
       const previousGoal = state.entities[id].goal;
       reduceNotice(state.entities[id], n);
+      if (streamingMethods.has(n.method)) liveStreamAt.set(id, Date.now());
+      if (n.method === 'thread/disconnected') liveStreamAt.delete(id);
       if(n.method==='viewer/executionState')draftFor(id).uncertain=n.params.uncertain===true;
       const goal = state.entities[id].goal;
       if (n.method === 'thread/goal/updated' && goal && goal.status !== previousGoal?.status && ['complete', 'blocked', 'usageLimited', 'budgetLimited'].includes(goal.status)) {
@@ -396,11 +430,13 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       if (n.method === 'thread/settings/updated' && !n.params.watchdogRunId && !draftFor(id).dirty) draftFor(id).desired = state.entities[id].nextSettings || state.entities[id].settings;
     }
     if (n.method === 'turn/completed' && id) {
+      liveStreamAt.delete(id);
+      if (id === state.selectedAgentId) void loadAgent(id, true);
       for (const [key, r] of Object.entries(state.requests)) if (r.params.threadId === id && (r.method !== 'mcpServer/elicitation/request' || r.params.turnId === (n.params.turn as Turn).id)) delete state.requests[key];
       draftFor(id).uncertain = false; if (state.currentId === id) markRead(id);
       const turn = n.params.turn as { id: string; status: string };
       if (state.entities[id]?.goal?.status !== 'active') notify(runtimeName(state.entities[id] || {})+(turn.status === 'completed' ? ' 本轮已完成' : ' 本轮已结束：' + turn.status), turn.id);
-      void loadThreads(false, true);
+      if (!agentParent(state.entities[id] || { id, cwd: '' }) || state.ids.includes(id)) void loadThreads(false, true);
     }
   }
   function resetRuntimeDraft(id:string,thread:Thread) {
@@ -412,7 +448,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   async function openThread(id: string, initial?: Snapshot): Promise<boolean> {
     if (!alive || archived.has(id)) return false;
-    const job = begin('open:' + id);
+    const scope = 'open:' + id, job = begin(scope);
     // Preserve already-buffered events when a newer read supersedes an older read.
     const queue = syncing.get(id) || []; syncing.set(id, queue);
     try {
@@ -431,16 +467,22 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       return true;
     } catch (e) { if (job.valid()) draftFor(id).readError = message(e); return false; }
     finally {
-      if (job.valid()) { syncing.delete(id); for (const n of queue) apply(n, id); }
+      if (reads.get(scope)?.signal === job.signal) {
+        const replay = job.valid() && !archived.has(id);
+        reads.delete(scope);
+        syncing.delete(id);
+        if (replay) for (const n of queue) apply(n, id);
+      }
     }
   }
   async function selectThread(id: string, initial?: Snapshot) {
-    if (!alive) return;
+    if (!alive || archived.has(id)) return;
     if (draft.value?.sending || draft.value?.uploading) { toast('请等待当前提交或上传完成'); return; }
     const generation = ++selectionGeneration; targetId = id; state.targetTurn=''; state.targetItem=''; state.hydrating = true; state.error = ''; draftFor(id).error = '';
     if (state.currentId !== id) { reads.get('agent')?.abort(); reads.get('agents')?.abort(); refreshes.delete('agents:' + state.currentId); refreshes.delete('agent:' + state.selectedAgentId); state.selectedAgentId = ''; state.agentError = ''; state.agentsError = ''; state.agentLoading = false; }
     // Show the cached transcript immediately; hydration still gates submissions.
     state.currentId = id;
+    pruneIdleSubagentHistory();
     const opened = await openThread(id, initial);
     if (!alive || generation !== selectionGeneration) return;
     state.hydrating = false;
@@ -472,7 +514,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     for (const controller of reads.values()) controller.abort(); reads.clear();
     refreshes.clear();
     state.listLoading = false; state.moreLoading = false;
-    syncing.clear(); snapshots.clear();
+    syncing.clear(); snapshots.clear(); agentHydrated.clear();
+    liveStreamAt.clear();
     state.hydrating = false;
     for (const d of Object.values(state.drafts)) { d.loading = false; d.extrasLoading = false; if (d.sending) d.uncertain = true; d.sending = false; d.stopping = false; d.goalSaving = false; }
     state.replying = {};
@@ -488,7 +531,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (n.seq !== undefined) { if (n.seq <= lastSeq) return; lastSeq = n.seq; }
     if(Array.isArray(n.params.runtimes))state.runtimes=n.params.runtimes as RuntimeState[];
     if(n.method==='viewer/offline' && n.params.runtimeId) {
-      for(const t of Object.values(state.entities))if(runtimeOf(t)===n.params.runtimeId){t.status={type:'systemError'};state.revisions[t.id]=(state.revisions[t.id]||0)+1;}
+      for(const t of Object.values(state.entities))if(runtimeOf(t)===n.params.runtimeId){liveStreamAt.delete(t.id);t.status={type:'systemError'};state.revisions[t.id]=(state.revisions[t.id]||0)+1;}
       for(const [id,r] of Object.entries(state.requests))if((r.subagent?.runtimeId||runtimeOf(state.entities[String(r.params.threadId)] || {}))===n.params.runtimeId)delete state.requests[id];
       return;
     }
@@ -496,6 +539,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (n.method === 'viewer/restartFailed') { finishRestart('后端重启失败，请重试；未发送的草稿仍保留'); return; }
     if (n.method === 'viewer/offline') { state.restarting = !!restartEpoch || n.params.restarting === true; invalidate(); state.connection = state.restarting ? '整个后端正在重启…' : 'Codex 已离线 · 正在恢复'; state.requests = {}; for (const t of Object.values(state.entities)) t.status = { type: 'systemError' }; return; }
     if (n.method === 'viewer/online' || n.method === 'viewer/resync') {
+      if (n.method === 'viewer/resync') { liveStreamAt.clear(); agentHydrated.clear(); }
       const restored = restartEpoch && epoch !== restartEpoch && n.params.online !== false ? restartEpoch : '';
       state.restarting = n.params.restarting === true || !!restartEpoch && !restored;
       state.connection = state.restarting ? '整个后端正在重启…' : n.params.online === false && !n.params.runtimes ? 'Codex 已离线 · 正在恢复' : '已连接';
@@ -534,7 +578,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (n.method === 'viewer/thread') { void loadThreads(false, true); return; }
     if (n.method === 'thread/started') {
       const t = n.params.thread as Thread | undefined;
-      if (t?.id && t.cwd) {
+      if (t?.id && t.cwd && !archived.has(t.id)) {
         const live = state.entities[t.id];
         if (live) { mergeThreadMetadata(live, t); } else state.entities[t.id] = t;
         state.revisions[t.id] = (state.revisions[t.id] || 0) + 1;
@@ -846,6 +890,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     // The server sends an initial resync; it owns bootstrap and reconnect reads.
     client.subscribe(receive, online => {
       streamOnline = online;
+      if (!online) liveStreamAt.clear();
       state.connection = state.restarting ? '整个后端正在重启…' : online ? '已连接' : options.remote ? '已离线' : '连接断开 · 重连中';
     }, report, () => !!restartEpoch && state.restarting);
     usageTimer = setInterval(refreshUsage, 60_000);

@@ -75,8 +75,8 @@ test('partial model refresh preserves known context capability and clears errors
   } finally { h.store.dispose(); }
 });
 
-test('agent polling leaves completed detail cached while the parent continues',async t=>{
-  t.mock.timers.enable({apis:['setInterval']});
+test('agent polling keeps cached detail, yields to live SSE, and syncs after silence or completion',async t=>{
+  t.mock.timers.enable({apis:['setInterval','Date'],now:10_000});
   const h=setup();
   try{
     const opening=h.store.selectThread('a');h.pending[0].job.resolve({...snapshot('a'),thread:{...thread('a'),status:{type:'active'}}});await opening;
@@ -86,10 +86,118 @@ test('agent polling leaves completed detail cached while the parent continues',a
     const reads=()=>h.calls.filter(p=>p==='/threads/child?refresh=1').length;
     const before=reads();t.mock.timers.tick(4000);await tick();assert.equal(reads(),before);
     h.emit({method:'turn/started',params:{threadId:'child',turn:{id:'next',status:'inProgress',items:[]}},seq:2});
+    t.mock.timers.tick(2000);await tick();assert.equal(reads(),before);
+    h.emit({method:'item/agentMessage/delta',params:{threadId:'child',turnId:'next',itemId:'answer',delta:'live'},seq:3});
+    const lists=h.calls.filter(p=>p==='/threads/a/subagents').length;
+    t.mock.timers.tick(4000);await tick();assert.equal(reads(),before);
+    assert.ok(h.calls.filter(p=>p==='/threads/a/subagents').length>lists);
     t.mock.timers.tick(2000);await tick();assert.equal(reads(),before+1);
+    const quietRead=h.pending.findLast(p=>p.path==='/threads/child?refresh=1')!;
+    h.emit({method:'turn/completed',params:{threadId:'child',turn:{id:'next',status:'completed',items:[]}},seq:4});
+    quietRead.job.resolve({...snapshot('child',3),thread:child});
+    await tick();assert.equal(reads(),before+2);
   }finally{h.store.dispose();}
 });
 
+
+test('a successfully hydrated empty idle child does not poll on subsequent ticks', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 10_000 });
+  const h = setup();
+  try {
+    const opening = h.store.selectThread('a');
+    h.pending.find(p => p.path === '/threads/a/open')!.job.resolve(snapshot('a'));
+    await opening;
+    const child = { ...thread('empty-child'), parentThreadId: 'a' };
+    h.emit({ method: 'thread/started', params: { thread: child }, seq: 1 });
+    h.store.setAgentsVisible(true);
+    h.store.selectAgent(child.id);
+    const route = '/threads/empty-child?refresh=1';
+    h.pending.find(p => p.path === route)!.job.resolve({ ...snapshot(child.id, 1), thread: child });
+    await tick();
+    assert.deepEqual(h.store.selectedAgent.value?.turns, []);
+    for (let i = 0; i < 5; i++) {
+      t.mock.timers.tick(2000);
+      await tick();
+      assert.equal(h.calls.filter(path => path === route).length, 1);
+    }
+  } finally { h.store.dispose(); }
+});
+
+test('deselecting or switching roots releases idle child history and reselecting reloads it', async () => {
+  const h = setup();
+  try {
+    const opening = h.store.selectThread('a');
+    h.pending.find(p => p.path === '/threads/a/open')!.job.resolve(snapshot('a'));
+    await opening;
+    const child: Thread = {
+      ...thread('child'), parentThreadId: 'a',
+      turns: [{ id: 'work', status: 'completed', items: [{ id: 'answer', type: 'agentMessage', text: 'Saved answer' }] }],
+    };
+    h.emit({ method: 'thread/started', params: { thread: structuredClone(child) }, seq: 1 });
+    const route = '/threads/child?refresh=1';
+    async function hydrate() {
+      h.store.selectAgent(child.id);
+      h.pending.findLast(p => p.path === route)!.job.resolve({ ...snapshot(child.id, 1), thread: structuredClone(child) });
+      await tick();
+      assert.equal(h.store.selectedAgent.value?.turns?.[0]?.items[0]?.text, 'Saved answer');
+    }
+    await hydrate();
+    h.store.selectAgent('');
+    assert.equal(h.store.state.entities.child?.turns, undefined);
+    assert.equal(h.store.state.entities.child?.preview, 'Saved answer');
+    assert.equal(h.store.state.entities.child?.parentThreadId, 'a');
+
+    await hydrate();
+    assert.equal(h.calls.filter(path => path === route).length, 2);
+    const switching = h.store.selectThread('b');
+    assert.equal(h.store.state.entities.child?.turns, undefined);
+    assert.equal(h.store.state.entities.child?.preview, 'Saved answer');
+    h.pending.find(p => p.path === '/threads/b/open')!.job.resolve(snapshot('b', 1));
+    await switching;
+  } finally { h.store.dispose(); }
+});
+
+test('a child completion leaves the main thread list alone while a root completion refreshes it', async () => {
+  const h = setup();
+  try {
+    const opening = h.store.selectThread('a');
+    h.pending.find(p => p.path === '/threads/a/open')!.job.resolve(snapshot('a'));
+    await opening;
+    const child = { ...thread('child'), parentThreadId: 'a' };
+    h.emit({ method: 'thread/started', params: { thread: child }, seq: 1 });
+    await tick();
+    const lists = () => h.calls.filter(path => path === '/threads').length;
+    const before = lists();
+    h.emit({ method: 'turn/completed', params: { threadId: child.id, turn: { id: 'child-work', status: 'completed', items: [] } }, seq: 2 });
+    await tick();
+    assert.equal(lists(), before);
+
+    h.emit({ method: 'turn/completed', params: { threadId: 'a', turn: { id: 'root-work', status: 'completed', items: [] } }, seq: 3 });
+    await tick();
+    assert.equal(lists(), before + 1);
+  } finally { h.store.dispose(); }
+});
+
+test('archiving during an open discards the snapshot, buffered updates and draft', async () => {
+  const h = setup();
+  try {
+    await tick();
+    const opening = h.store.selectThread('a');
+    const read = h.pending.find(p => p.path === '/threads/a/open')!;
+    h.store.setText('draft');
+    h.emit({ method: 'turn/started', params: { threadId: 'a', turn: { id: 'work', status: 'inProgress', items: [] } }, seq: 1 });
+    h.emit({ method: 'viewer/threadArchived', params: { threadId: 'a' }, seq: 2 });
+    assert.equal(read.signal?.aborted, true);
+    read.job.resolve(snapshot('a'));
+    await opening;
+    h.emit({ method: 'turn/completed', params: { threadId: 'a', turn: { id: 'work', status: 'completed', items: [] } }, seq: 3 });
+    await tick();
+    assert.equal(h.store.state.entities.a, undefined);
+    assert.equal(h.store.state.revisions.a, undefined);
+    assert.equal(h.store.state.drafts.a, undefined);
+    assert.equal(h.store.state.currentId, '');
+  } finally { h.store.dispose(); }
+});
 
 test('managed Codex snapshots preserve local settings and drafts and gate sends while locked',async()=>{
   const h=setup();

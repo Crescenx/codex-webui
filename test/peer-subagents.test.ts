@@ -7,9 +7,21 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
+import { RuntimeServers } from '../server/runtimes.ts';
 import type { Obj, Thread } from '../shared/protocol.ts';
 
 const peerModule = fileURLToPath(new URL('../../antigravity-acp-exoskeleton/examples/viewer-peers.mjs', import.meta.url));
+
+const stubPeers = 'data:text/javascript,' + encodeURIComponent(`
+  export const archiveCalls = [];
+  export class ViewerPeers {
+    async archived(side, id) { archiveCalls.push([side, id]); }
+    isChild(side, id) { return side === 'codex' && id.startsWith('cache-child-'); }
+    event() { return false; }
+    offline() {}
+    async close() {}
+  }
+`);
 
 class Recording extends AppServer {
   calls: { method: string; params: Obj }[] = [];
@@ -31,6 +43,83 @@ async function until(check: () => Promise<boolean>, timeoutMs = 6000) {
   }
   throw Error('condition did not settle');
 }
+
+test('successful archive RPCs call the PeerBridge hook for both native runtimes', async t => {
+  const codex = new AppServer(), google = new AppServer();
+  const archive = (method: string, params: Obj) => {
+    assert.equal(method, 'thread/archive');
+    if (params.threadId === 'rejected') throw Error('archive rejected');
+    return { archived: true };
+  };
+  const codexCall = t.mock.method(codex, 'call', async (method: string, params: Obj) => archive(method, params));
+  const googleCall = t.mock.method(google, 'call', async (method: string, params: Obj) => archive(method, params));
+  const adapter = new RuntimeServers(codex, google);
+  await adapter.enablePeers(stubPeers, '/tmp');
+  try {
+    const { archiveCalls } = await import(stubPeers);
+    assert.deepEqual(await adapter.call('thread/archive', { threadId: 'codex-root' }), { archived: true });
+    assert.deepEqual(await adapter.call('thread/archive', { threadId: 'agy:google-root' }), { archived: true });
+    await assert.rejects(adapter.call('thread/archive', { threadId: 'rejected' }), /archive rejected/);
+    assert.deepEqual(codexCall.mock.calls[0]!.arguments, ['thread/archive', { threadId: 'codex-root' }]);
+    assert.deepEqual(googleCall.mock.calls[0]!.arguments, ['thread/archive', { threadId: 'google-root' }]);
+    assert.deepEqual(archiveCalls, [['codex', 'codex-root'], ['antigravity', 'google-root']]);
+  } finally { await adapter.closePeers(); }
+});
+
+test('idle child reads return full history and both terminal paths retain metadata only', async () => {
+  const dir = await mkdtemp('/tmp/viewer-child-cache-');
+  const codex = new Recording({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
+  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter: codex, antigravity: new AppServer(), peerModule: stubPeers });
+  try {
+    const cookie = (await fetch(app.launchUrl, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+    const root = (await codex.call('thread/start', { cwd: dir })).thread as Thread;
+    const read = async (id: string) => {
+      const response = await fetch(app.origin + '/api/threads/' + id + '?refresh=1', { headers: { cookie } });
+      assert.equal(response.status, 200);
+      return (await response.json()).thread as Thread;
+    };
+    const setReadError = (id: string, error: Obj | null) => codex.call('mock/threadReadError', { threadId: id, error });
+    const emptyRollout = { code: -32600, message: 'rollout at /mock/agent.jsonl is empty' };
+
+    for (const terminal of ['read', 'notice']) {
+      const id = 'cache-child-' + terminal;
+      await codex.call('mock/agent', { threadId: root.id, id, silent: true });
+      await codex.call('mock/agentEvent', { threadId: id, delta: 'saved answer', status: terminal === 'read' ? 'completed' : 'inProgress', silent: true });
+      const full = await read(id);
+      assert.equal(full.turns?.[0]?.items.at(-1)?.text, 'saved answer');
+      assert.equal(full.turns?.[0]?.status, terminal === 'read' ? 'completed' : 'inProgress');
+      await setReadError(id, emptyRollout);
+      if (terminal === 'notice') {
+        assert.deepEqual((await read(id)).turns, full.turns);
+        let entered!: () => void, release!: (result: Obj) => void;
+        const started = new Promise<void>(resolve => { entered = resolve; });
+        const stale = new Promise<Obj>(resolve => { release = resolve; });
+        const call = codex.call.bind(codex);
+        codex.call = async (method, params) => {
+          if (method !== 'thread/read' || params?.threadId !== id) return call(method, params);
+          entered();
+          return stale;
+        };
+        const inFlight = read(id);
+        await started;
+        await codex.call('mock/agentEvent', { threadId: id, status: 'completed' });
+        codex.call = call;
+        release({ thread: full });
+        assert.equal((await inFlight).turns?.[0]?.status, 'completed');
+      }
+      const cached = await read(id);
+      assert.equal(cached.id, id);
+      assert.equal(cached.parentThreadId, root.id);
+      assert.equal(cached.status?.type, 'idle');
+      assert.equal(cached.turns, undefined, terminal);
+      await setReadError(id, null);
+      assert.equal((await read(id)).turns?.[0]?.items.at(-1)?.text, 'saved answer');
+    }
+  } finally {
+    await app.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('PeerBridge cross-provider subagents stay hidden from sidebar, stay read-only, survive restart, and stop cleanly', async (t) => {
   const dir = await mkdtemp('/tmp/viewer-peer-subagents-');
@@ -99,6 +188,18 @@ test('PeerBridge cross-provider subagents stay hidden from sidebar, stay read-on
     const parent = started.data.thread as Thread;
     const parentBare = parent.id.slice(4);
 
+    await t.test('early branch and native subagent starts are forwarded before PeerBridge registration', async () => {
+      for (const thread of [
+        { id: 'early-branch', cwd: path.join(dir, 'data', 'peer-worktrees', 'trees', 'early-branch') },
+        { id: 'early-native', cwd: path.join(dir, 'external'), parentThreadId: parent.id },
+      ]) {
+        codex.emit('notice', { method: 'thread/started', params: { thread } });
+        codex.emit('notice', { method: 'turn/started', params: { threadId: thread.id, turn: { id: 'early-turn', status: 'inProgress', items: [] } } });
+        await until(async () => sseEvents.some(e => e.params.threadId === thread.id && e.method === 'turn/started'));
+        assert.deepEqual(sseEvents.filter(e => e.params.threadId === thread.id).map(e => e.method), ['thread/started', 'turn/started']);
+      }
+    });
+
     // Trigger PeerBridge cross-provider spawn from Antigravity -> Codex (running hold-tool).
     google.emit('request', {
       id: 'peer-call-1',
@@ -118,6 +219,9 @@ test('PeerBridge cross-provider subagents stay hidden from sidebar, stay read-on
 
     // Real-time SSE notification must fire for the parent thread.
     await until(async () => sseEvents.some((e) => e.method === 'viewer/subagentsChanged' && e.params.threadId === parent.id));
+    const startedChildId = codex.calls.find(c => c.method === 'turn/start')?.params.threadId;
+    assert.equal(typeof startedChildId, 'string');
+    await until(async () => sseEvents.some(e => e.params.threadId === startedChildId && e.method === 'turn/started'));
 
     // Top-level GET /api/threads must NEVER expose the Codex PeerBridge child.
     const topList = await req('/threads');

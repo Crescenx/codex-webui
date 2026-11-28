@@ -102,6 +102,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   const publicOrigin = options.publicOrigin === undefined ? undefined : normalizePublicOrigin(options.publicOrigin);
   const restored = await restoreRestartState(options.runtimeDir, options.port);
   const roots = await Promise.all(options.roots.map(p => realpath(p)));
+  const peerWorktreesRoot = path.join(options.dataDir, 'peer-worktrees');
   if (!roots.length) throw new Error('At least one --root is required');
   await mkdir(options.runtimeDir, { recursive: true, mode: 0o700 }); await chmod(options.runtimeDir, 0o700);
   const privateRuntime = await realpath(options.runtimeDir);
@@ -124,7 +125,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   const agyBinary=process.env.VIEWER_AGY_BINARY || ['release/antigravity-app-server','debug/antigravity-app-server','debug/antigravity-harness'].map(p=>fileURLToPath(new URL('../../antigravity-acp-exoskeleton/target/'+p,import.meta.url))).find(existsSync);
   const agyHome=path.join(options.dataDir,'antigravity-app-server');
   const corePath=(version:string)=>path.join(os.homedir(),'.local/opt/antigravity-app',version,'language_server');
-  const agyCore=process.env.AGY_APP_CORE_BINARY || corePath('2.33.0');
+  const agyCore=process.env.AGY_APP_CORE_BINARY || ['2.35.2','2.33.0'].map(corePath).find(existsSync) || corePath('2.35.2');
   const google=options.antigravity || (options.antigravity!==false&&!options.adapter&&agyBinary?new AppServer({command:agyBinary,args:[],cwd:roots[0],env:{...process.env,AGY_VIEWER_IMAGE_ROOT:uploads.root,AGY_APP_SERVER_HOME:agyHome,AGY_APP_CORE_BINARY:agyCore,AGY_APP_AUTH_HOME:process.env.AGY_APP_AUTH_HOME||path.join(agyHome,'app-auth')}}):undefined);
   const adapter = new RuntimeServers(options.adapter || new AppServer({ cwd: roots[0] }),google);
   const installedPeers=path.join(os.homedir(),'.local','libexec','peer-bridge','viewer-peers.mjs');
@@ -316,10 +317,17 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     if(stopped)return;
     if(n.method==='viewer/catalogUpdated'){controlSettings=undefined;publish(n.method,n.params);return;}
     if(n.method==='skills/changed' || n.method==='account/rateLimits/updated' || n.method==='viewer/subagentsChanged') {publish(n.method,n.params);return;}
+    let id = typeof n.params.threadId === 'string' ? n.params.threadId : undefined;
     if (n.method === 'thread/started') {
-      try { const t = threadFrom(n.params.thread); if (roots.some(r => inside(r, t.cwd)) || adapter.isSubagent(t.id)) threads.set(t.id, { ...threads.get(t.id), ...t }); } catch { /* ignore unrelated malformed metadata */ }
+      try {
+        const t = threadFrom(n.params.thread);
+        id ??= t.id;
+        if (roots.some(r => inside(r, t.cwd)) || inside(peerWorktreesRoot, t.cwd) || Boolean(agentParent(t)) || adapter.isSubagent(t.id)) {
+          threads.set(t.id, { ...threads.get(t.id), ...t });
+        }
+      } catch { /* ignore unrelated malformed metadata */ }
     }
-    const id = typeof n.params.threadId === 'string' ? n.params.threadId : n.method === 'thread/started' ? (n.params.thread as Thread | undefined)?.id : undefined;
+    if (id && !threads.has(id) && adapter.isSubagent(id)) threads.set(id, { id, cwd: '', turns: [] });
     if (n.method === 'thread/disconnected' && id) {
       resumedThreads.delete(id);
       if (n.params.status === 'unknown') {
@@ -347,7 +355,15 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     const watchRun = id ? watchdogs.activeForThread(id) : undefined;
     if (id && threads.has(id)) publish(n.method, { ...n.params, threadId: id, ...(watchRun ? { watchdogRunId: watchRun.id } : {}) });
     if (id && ['turn/started','turn/completed','item/completed'].includes(n.method)) reconcileWatchdog(id);
-    if(n.method==='turn/completed')void tickWatchdogs();
+    if(n.method==='turn/completed'){
+      const t = id && adapter.isSubagent(id) ? threads.get(id) : undefined;
+      if (id && t?.turns) {
+        const metadata = { ...t, turns: undefined };
+        revisions.set(metadata, revisions.get(t) || 0);
+        threads.set(id, metadata);
+      }
+      void tickWatchdogs();
+    }
   });
   adapter.on('request', (m: Obj) => {
     const params = object(m.params); const method = string(m.method);
@@ -429,9 +445,20 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     await authorizeThreadCwd(id, fresh.cwd);
     if (!history) return fresh;
     const latest = threads.get(id);
-    const t = latest ? Object.assign(latest, mergeAgentHistory(fresh, latest, (revisions.get(latest) || 0) !== (revision || 0))) : fresh;
-    revisions.set(t, (revisions.get(t) || 0) + 1);
-    threads.set(id, t); await refreshGoal(t); return t;
+    const latestRevision = latest ? revisions.get(latest) || 0 : 0;
+    const child = adapter.isSubagent(id);
+    // Completion can compact the cache while an older read still holds the updated live turn.
+    const mergeBase = child && latest && !latest.turns && live?.turns && live.status?.type === 'idle'
+      ? { ...latest, turns: live.turns } : latest;
+    const merged = mergeBase ? mergeAgentHistory(fresh, mergeBase, latestRevision !== (revision || 0)) : fresh;
+    const idleChild = child && merged.status?.type !== 'active' && !merged.turns?.some(v => v.status === 'inProgress');
+    const t = latest && !idleChild ? Object.assign(latest, merged) : merged;
+    const cached = idleChild ? { ...t, turns: undefined } : t;
+    revisions.set(cached, latestRevision + 1);
+    threads.set(id, cached);
+    await refreshGoal(cached);
+    if (idleChild) { t.goal = cached.goal; t.goalError = cached.goalError; }
+    return t;
   }
   async function recoverRuntimeThread(id:string) {
     if(busy.has(id)||requestsFor(id).length||watchdogs.activeForThread(id))throw new HttpError(409,'原任务仍在执行或等待处理');

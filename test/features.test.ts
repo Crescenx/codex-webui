@@ -54,6 +54,11 @@ test('activity lifecycle, summaries and plans are reduced without empty details'
   assert.equal(activity({id:'read',type:'dynamicToolCall',result:{summary:null}},turn).subject,'');
   reduceNotice(t,{method:'item/plan/delta',params:{...params,itemId:'p',delta:'a plan'}});assert.equal(turn.items[1].text,'a plan');
 });
+test('cancelled activities stay cancelled in a completed turn', () => {
+  const turn: Turn = { id: 'done', status: 'completed', items: [] };
+  assert.equal(activity({ id: 'command', type: 'commandExecution', status: 'cancelled', exitCode: -1 }, turn).state, 'cancelled');
+  assert.equal(activity({ id: 'tool', type: 'dynamicToolCall', status: 'cancelled' }, turn).state, 'cancelled');
+});
 test('disconnected execution stops running state and preserves received history',()=>{
   const t:Thread={id:'t',cwd:'/tmp',status:{type:'active'},turns:[{id:'done',status:'completed',items:[]},{id:'active',status:'inProgress',items:[{id:'message',type:'userMessage'}]}]};
   reduceNotice(t,{method:'viewer/executionState',params:{threadId:'t',uncertain:true,error:'connection lost'}});

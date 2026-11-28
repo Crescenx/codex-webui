@@ -26,6 +26,7 @@ export class RuntimeServers extends AppServer {
   private peers?: {
     attach(side:RuntimeId, method:string, params:Obj):Promise<Obj>;
     descendants(side:RuntimeId,id:string):{side:RuntimeId;parentSide:RuntimeId;parentId:string;thread:Obj}[];
+    archived?(side:RuntimeId,id:string):Promise<void>;
     isChild?(side:RuntimeId,id:string):boolean;
     parentOf?(side:RuntimeId,id:string):{parentSide:RuntimeId;parentId:string;rootSide?:RuntimeId;rootId?:string;live?:boolean;role?:string|null;model?:string|null;task?:string;workflow?:boolean;state?:string;answer?:string|null;cwd?:string;rootCwd?:string;workspaceMode?:string}|undefined;
     hasActiveChildren?(side:RuntimeId,id:string):boolean;
@@ -192,6 +193,11 @@ export class RuntimeServers extends AppServer {
         if(method==='turn/start')this.peers?.settings(runtime,p);
         result=await client.call(method,p);
         if(method==='thread/settings/update')this.peers?.settings(runtime,p);
+        if(method==='thread/archive' && this.peers){
+          if(this.peers.archived)await this.peers.archived(runtime,String(p.threadId));
+          // Older PeerBridge versions expose cleanup through the native notification handler.
+          else this.peers.event(runtime,{method:'thread/archived',params:{threadId:p.threadId}});
+        }
       }
       if(method==='thread/list' && !p.ancestorThreadId && this.peers?.isChild) {
         const keep=(rows:unknown[])=>rows.filter(raw=>!this.peers!.isChild!(runtime,String(bareThread(object(raw).id))));
@@ -210,11 +216,15 @@ export class RuntimeServers extends AppServer {
       if(runtime==='antigravity'&&method==='thread/loaded/list')out.data=(result.data as string[]||[]).map(id=>threadPrefix+id);
       if(method==='thread/list' && typeof p.ancestorThreadId==='string' && !p.cursor && this.peers) {
         const native=out.data as Obj[];
+        const indices=new Map<string,number>();
+        for(const [index,row] of native.entries()){
+          if(typeof row.id==='string' && !indices.has(row.id))indices.set(row.id,index);
+        }
         for(const member of this.peers.descendants(runtime,p.ancestorThreadId)){
           const row=this.output({thread:member.thread},member.side).thread as Obj;
-          const idx=native.findIndex(t=>t.id===row.id);
+          const id=string(row.id),idx=indices.get(id);
           const entry={...row,runtimeId:member.side,readOnly:true,parentThreadId:member.parentSide==='antigravity'?threadPrefix+member.parentId:member.parentId};
-          if(idx<0)native.push(entry);
+          if(idx===undefined){indices.set(id,native.length);native.push(entry);}
           else native[idx]={...native[idx],...entry};
         }
       }

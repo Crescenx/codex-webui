@@ -1,5 +1,6 @@
 import type { Item, Turn } from '../shared/protocol.ts';
 export function activityState(item:Item,turn:Turn) {
+  if (item.status === 'cancelled') return 'cancelled';
   const failed = item.status === 'failed' || item.status === 'declined' || typeof item.exitCode === 'number' && item.exitCode !== 0;
   let state = item.viewerState || 'unknown';
   if (failed) state = 'failed';

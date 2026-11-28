@@ -6,6 +6,7 @@ const store = useViewer();
 const props = defineProps<{ expanded: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const selected = computed(() => store.agents.value.find(a => a.id === store.state.selectedAgentId));
+const agentNames = computed(() => new Map(store.agents.value.map(a => [a.id, a.name])));
 const running = computed(() => store.runningSubagents.value);
 const legacy = computed(() => !!store.selectedAgent.value?.hybrid?.agent);
 function modelLabel(agent: { runtimeId?: string; model?: string }) {
@@ -26,9 +27,10 @@ onBeforeUnmount(() => store.setAgentsVisible(false));
         <button v-for="agent in store.agents.value" :key="agent.id" class="agent-node" :class="{ selected: selected?.id === agent.id }" :style="{ '--agent-depth': agent.depth }" :data-agent-id="agent.id" :aria-pressed="selected?.id === agent.id" @click="store.selectAgent(agent.id)">
           <span class="agent-node-heading"><strong>{{ agent.name }}</strong><span v-if="agent.workflow" class="agent-pill">Workflow</span><span class="agent-state" :data-state="agent.state">{{ agent.label }}</span></span>
           <span v-if="modelLabel(agent)" class="agent-meta subtle">{{ modelLabel(agent) }}</span>
-          <span v-if="agent.depth" class="agent-parent subtle">由 {{ store.agents.value.find(a => a.id === agent.parentId)?.name || agent.parentId }} 派发</span>
+          <span v-if="agent.depth" class="agent-parent subtle">由 {{ agentNames.get(agent.parentId) || agent.parentId }} 派发</span>
           <span v-if="agent.task" class="agent-task">{{ agent.task }}</span>
-          <span v-if="agent.summary" class="agent-summary subtle">{{ agent.summary }}</span>
+          <span v-if="agent.summary && (agent.state !== 'errored' || agent.summary.trim() !== agent.error)" class="agent-summary subtle">{{ agent.summary }}</span>
+          <span v-if="agent.state === 'errored' && agent.error" class="agent-summary agent-error">{{ agent.error }}</span>
         </button>
       </div>
       <div v-if="store.state.agentsError" class="rail-error" role="alert">{{ store.state.agentsError }}<button class="quiet" @click="store.loadSubagents()">重试</button></div>
@@ -37,8 +39,13 @@ onBeforeUnmount(() => store.setAgentsVisible(false));
         <p v-if="store.state.agentLoading && !store.selectedAgent.value?.turns?.length" class="subtle rail-note">正在读取记录…</p>
         <p v-else-if="!store.state.agentError && !store.selectedAgent.value?.turns?.length" class="subtle rail-note">暂无已保存的执行记录</p>
         <div v-if="store.state.agentError" class="rail-error" role="alert">{{ store.state.agentError }}<button class="quiet" @click="store.loadAgent()">重试</button></div>
+        <div v-if="selected.error && !store.state.agentError" class="rail-error" role="alert">{{ selected.error }}</div>
         <Conversation :key="store.state.selectedAgentId" :thread="store.selectedAgent.value" readonly />
       </section>
     </template>
   </aside>
 </template>
+
+<style scoped>
+.agent-error { color: var(--status-failed); }
+</style>
