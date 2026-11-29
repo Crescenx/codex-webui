@@ -27,15 +27,25 @@ const streamingMethods = new Set([
 ]);
 const questionPrefix = (item: DeepReadonly<Pick<Item, 'questions'>>) => '回答 Codex 提问：\n' + (item.questions || []).map((q, i) => `${i + 1}. ${q.title}`).join('\n') + '\n\n';
 
-export function createViewerStore(client = createClient(), storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = viewerWindow().localStorage, options: { reloadOnRestart?: boolean; sessionKey?: string; beforeReload?: () => void; hostName?: string; remote?: boolean } = {}) {
+function compactTimestamps(map: Record<string, number>, minExclusive = 0, maxEntries = 1000) {
+  const entries = Object.entries(map).filter(([, time]) => Number.isFinite(time) && time > minExclusive);
+  if (entries.length > maxEntries) entries.sort((a, b) => b[1] - a[1]);
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+export function createViewerStore(client = createClient(), storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = viewerWindow().localStorage, options: { reloadOnRestart?: boolean; sessionKey?: string; beforeReload?: () => void; hostName?: string; remote?: boolean; storagePrefix?: string } = {}) {
   const restartDraftKey = options.sessionKey || reloadKey;
+  const prefix = options.storagePrefix || '';
   const read = <T>(key: string, fallback: T): T => { try { return JSON.parse(storage.getItem(key) || 'null') ?? fallback; } catch { return fallback; } };
   const save = (key: string, value: unknown) => { try { if (value === undefined) storage.removeItem(key); else storage.setItem(key, JSON.stringify(value)); } catch {} };
   const state = reactive({
     entities: {} as Record<string, Thread>, ids: [] as string[], currentId: '', hydrating: false, cursor: null as string | null,
     revisions: {} as Record<string, number>,
     drafts: {} as Record<string, Draft>, requests: {} as Record<string, PendingRequest>, replying: {} as Record<string, boolean>,
-    read: read<Record<string, number>>('viewer-read', {}), collapsed: read<Record<string, boolean>>('viewer-projects', {}),
+    read: read<Record<string, number>>('viewer-read', {}),
+    readBaseline: read<number>('viewer-read-baseline', 0),
+    visited: read<Record<string, number>>('viewer-visited', {}),
+    collapsed: read<Record<string, boolean>>('viewer-projects', {}),
     connection: '连接中', restarting: false, restartPending: false, authExpired: false, error: '', toast: '',
     runtimes: [] as RuntimeState[], permissionSaving: '', permissionRevision:0, modelPolicyRevision:0,
     listLoading: false, moreLoading: false, listError: '',
@@ -50,6 +60,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let usageTimer: ReturnType<typeof setInterval> | undefined, usageRevision = 0, googleUsageRevision = 0;
   let agentTimer: ReturnType<typeof setInterval> | undefined;
+  let storageWindow: ReturnType<typeof viewerWindow> | undefined;
   const reads = new Map<string, AbortController>();
   const snapshots = new Map<string, number>();
   const agentHydrated = new Set<string>();
@@ -58,7 +69,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   const notified = new Set<string>();
   const uploadQueue: { threadId: string; task: UploadTask; resolve: () => void }[] = [];
   let uploading = false;
-  let listLoaded = false;
+  let paginated = false, staleCursor = false;
   let threadRead: Promise<void> | undefined;
   const refreshes = new Map<string, { running: boolean; dirty: boolean; promise: Promise<void> }>();
   function refresh(scope: string, read: () => Promise<void>, changed = false): Promise<void> {
@@ -136,6 +147,14 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     reads.get('open:'+id)?.abort(); reads.delete('open:'+id); syncing.delete(id);
     snapshots.delete(id); agentHydrated.delete(id);
     state.ids=state.ids.filter(v=>v!==id); delete state.entities[id]; delete state.revisions[id]; delete state.drafts[id];
+    for (const field of ['read', 'visited'] as const) {
+      const map = state[field], key = 'viewer-' + field;
+      if (!Object.hasOwn(map, id)) continue;
+      delete map[id];
+      mergeTimestamps(key, map);
+      state[field] = compactTimestamps(map, field === 'read' ? state.readBaseline : 0);
+      save(key, state[field]);
+    }
     if(state.currentId===id){++selectionGeneration;targetId='';state.currentId='';state.hydrating=false;}
   }
   async function archiveThread(id:string){await client.request(`/threads/${encodeURIComponent(id)}/archive`,{});if(!alive)return;removeThread(id);toast('已删除会话');}
@@ -154,7 +173,55 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     reads.set(scope, controller);
     return { signal: controller.signal, valid: () => alive && generation === connectionGeneration && reads.get(scope) === controller && !controller.signal.aborted };
   }
-  function markRead(id: string) { state.read[id] = Date.now() / 1000; save('viewer-read', state.read); }
+  function mergeTimestamps(key: string, map: Record<string, number>) {
+    for (const [id, time] of Object.entries(read<Record<string, number>>(key, {}))) {
+      if (!archived.has(id) && Number.isFinite(time)) map[id] = Math.max(map[id] || 0, time);
+    }
+  }
+  function readAt(id: string) { return Math.max(state.read[id] || 0, state.readBaseline || 0); }
+  function markRead(id: string, updatedAt?: number) {
+    mergeTimestamps('viewer-read', state.read);
+    state.readBaseline = Math.max(state.readBaseline, read<number>('viewer-read-baseline', 0));
+    const entityTime = updatedAt ?? state.entities[id]?.updatedAt ?? 0;
+    state.read[id] = Math.max(entityTime > 0 ? entityTime : Date.now() / 1000, readAt(id));
+    state.read = compactTimestamps(state.read, Math.max(state.readBaseline, 0));
+    save('viewer-read', state.read);
+  }
+  function markAllRead() {
+    const maxUpdated = Object.values(state.entities).reduce((m, t) => Math.max(m, t.updatedAt || 0), 0);
+    const next = Math.max(maxUpdated > 0 ? maxUpdated : Date.now() / 1000, state.readBaseline || 0, read<number>('viewer-read-baseline', 0));
+    state.readBaseline = next;
+    save('viewer-read-baseline', next);
+    state.read = {};
+    save('viewer-read', state.read);
+  }
+  function markVisited(id: string) {
+    mergeTimestamps('viewer-visited', state.visited);
+    const now = Date.now() / 1000;
+    const maxEntity = Object.values(state.entities).reduce((m, t) => Math.max(m, t.updatedAt || 0), 0);
+    const maxVisited = Object.values(state.visited).reduce((m, v) => Math.max(m, Number.isFinite(v) ? v : 0), 0);
+    const floor = Math.max(maxEntity > now ? maxEntity : 0, maxVisited >= now ? maxVisited : 0);
+    state.visited[id] = floor > 0 ? floor + 0.001 : now;
+    state.visited = compactTimestamps(state.visited);
+    save('viewer-visited', state.visited);
+  }
+  function activityAt(t: DeepReadonly<Pick<Thread, 'id' | 'updatedAt'>>): number {
+    return Math.max(state.visited[t.id] || 0, t.updatedAt || 0);
+  }
+  function syncStorage(e: StorageEvent) {
+    if (e.key === null || e.key === prefix + 'viewer-read-baseline') {
+      state.readBaseline = Math.max(state.readBaseline, read<number>('viewer-read-baseline', 0));
+      state.read = compactTimestamps(state.read, Math.max(state.readBaseline, 0));
+    }
+    if (e.key === null || e.key === prefix + 'viewer-read') {
+      mergeTimestamps('viewer-read', state.read);
+      state.read = compactTimestamps(state.read, Math.max(state.readBaseline, 0));
+    }
+    if (e.key === null || e.key === prefix + 'viewer-visited') {
+      mergeTimestamps('viewer-visited', state.visited);
+      state.visited = compactTimestamps(state.visited);
+    }
+  }
   function notify(text: string, id: string) {
     if (notified.has(id)) return; notified.add(id);
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && viewerDocument().hidden) new Notification(text, { icon: new URL('./assets/icon.png', import.meta.url).href });
@@ -164,7 +231,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (t.status?.activeFlags?.some(f => /waiting/.test(f)) || Object.values(state.requests).some(r => (r.params.threadId === t.id || r.rootThreadId === t.id))) return ['attention', '等待输入'];
     if (t.status?.type === 'active') return ['running', '进行中'];
     if (t.status?.type === 'systemError' || t.turns?.at(-1)?.status === 'failed') return ['failed', '失败'];
-    return (t.updatedAt || 0) > (state.read[t.id] || 0) && t.id !== state.currentId ? ['unread', '未读'] : ['idle', '空闲'];
+    return (t.updatedAt || 0) > readAt(t.id) && t.id !== state.currentId ? ['unread', '未读'] : ['idle', '空闲'];
   }
   async function loadThreads(more = false, changed = false) {
     if (!alive || state.authExpired || (more && !state.cursor)) return;
@@ -197,13 +264,36 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
           }
           else state.entities[t.id] = t;
         }
+        if (!more && !state.readBaseline) {
+          const maxUpdated = result.data.reduce((m, t) => Math.max(m, t.updatedAt || 0),
+            Object.values(state.entities).reduce((m, t) => Math.max(m, t.updatedAt || 0), 0));
+          const maxSeen = Math.max(maxUpdated > 0 ? maxUpdated : Date.now() / 1000, read<number>('viewer-read-baseline', 0));
+          state.readBaseline = maxSeen;
+          save('viewer-read-baseline', maxSeen);
+          mergeTimestamps('viewer-read', state.read);
+          state.read = compactTimestamps(state.read, maxSeen);
+          save('viewer-read', state.read);
+        }
+        const viewed = state.entities[state.currentId];
+        if (viewed && (viewed.updatedAt || 0) > readAt(viewed.id)) markRead(viewed.id, viewed.updatedAt);
         state.ids = [...new Set([...state.ids, ...result.data.filter(t=>!archived.has(t.id)&&!agentParent(t)).map(t => t.id), ...(state.currentId ? [state.currentId] : [])])];
         const failures=Object.entries(result.runtimeErrors||{});
-        if(failures.length)state.listError=failures.map(([id,error])=>(id==='antigravity'?'Antigravity':'Codex')+' 列表暂不可用：'+error).join('；')+'。其他后端结果已保留，可重试加载。';
+        if(failures.length){state.listError=failures.map(([id,error])=>(id==='antigravity'?'Antigravity':'Codex')+' 列表暂不可用：'+error).join('；')+'。其他后端结果已保留，可重试加载。';if(more && /invalid cursor/i.test(state.listError))staleCursor=true;}
         if (!failures.length && more && result.nextCursor && result.nextCursor === state.cursor) throw new Error('历史分页未前进，请刷新后重试');
-        if (more || !listLoaded) state.cursor = result.nextCursor;
-        listLoaded = true;
-      } catch (e) { if (job.valid()) state.listError = message(e); }
+        if (more) {
+          state.cursor = result.nextCursor;
+          if (!failures.length) { paginated = true; staleCursor = false; }
+        } else if (!paginated || staleCursor) {
+          state.cursor = result.nextCursor;
+          paginated = false;
+          staleCursor = false;
+        }
+      } catch (e) {
+        if (job.valid()) {
+          state.listError = message(e);
+          if (more && /invalid cursor/i.test(state.listError)) staleCursor = true;
+        }
+      }
       finally { if (job.valid()) state[loading] = false; release(); if (threadRead === current) threadRead = undefined; }
     }, changed);
   }
@@ -402,6 +492,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       }
       if(n.method!=='viewer/hybridMetadata')state.revisions[id]=(state.revisions[id]||0)+1;
       draftFor(id).uncertain=!!thread.executionUncertain;
+      if (state.currentId === id) markRead(id, thread.updatedAt);
       if(state.agentsVisible)void loadSubagents(true);
       return;
     }
@@ -464,6 +555,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       const d = draftFor(id); d.uncertain = !!result.uncertain || !!result.thread.executionUncertain; d.readError = '';
       reconcileQueued(id);
       if (!d.dirty) d.desired = result.thread.nextSettings || result.thread.settings;
+      if (state.currentId === id) markRead(id, result.thread.updatedAt);
       return true;
     } catch (e) { if (job.valid()) draftFor(id).readError = message(e); return false; }
     finally {
@@ -478,6 +570,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   async function selectThread(id: string, initial?: Snapshot) {
     if (!alive || archived.has(id)) return;
     if (draft.value?.sending || draft.value?.uploading) { toast('请等待当前提交或上传完成'); return; }
+    markRead(id);
+    markVisited(id);
     const generation = ++selectionGeneration; targetId = id; state.targetTurn=''; state.targetItem=''; state.hydrating = true; state.error = ''; draftFor(id).error = '';
     if (state.currentId !== id) { reads.get('agent')?.abort(); reads.get('agents')?.abort(); refreshes.delete('agents:' + state.currentId); refreshes.delete('agent:' + state.selectedAgentId); state.selectedAgentId = ''; state.agentError = ''; state.agentsError = ''; state.agentLoading = false; }
     // Show the cached transcript immediately; hydration still gates submissions.
@@ -487,7 +581,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (!alive || generation !== selectionGeneration) return;
     state.hydrating = false;
     if (opened) {
-      state.currentId = id; markRead(id); void loadControls(id, false); void loadSubagents();
+      state.currentId = id; void loadControls(id, false); void loadSubagents();
     }
     else { state.error = draftFor(id).readError; targetId = state.currentId; }
   }
@@ -511,6 +605,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   function invalidate() {
     ++connectionGeneration; ++selectionGeneration;
+    paginated = false; staleCursor = false;
     for (const controller of reads.values()) controller.abort(); reads.clear();
     refreshes.clear();
     state.listLoading = false; state.moreLoading = false;
@@ -739,6 +834,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     const durable=hasReferences;
     if(hasReferences && (!d.catalog.capabilities?.references?.snapshot || [...sentReferences,...d.queued.flatMap(q=>q.references || [])].some(r=>r.kind==='session') && !d.catalog.capabilities?.references?.session)) {report('当前后端不支持这些引用；草稿已保留，请重新加载配置',id);return false;}
     if (!text.trim() && !attachments.length && !queued.length && !sentReferences.length) return false;
+    markVisited(id);
+    markRead(id);
     let batchId: string | undefined = queued.length ? crypto.randomUUID() : undefined;
     d.sending = true; d.error = ''; state.error = '';
     try {
@@ -887,6 +984,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (started || !alive) return;
     started = true;
     targetId = id;
+    if (typeof document !== 'undefined' && (viewerDocument().defaultView || typeof window !== 'undefined')) {
+      storageWindow = viewerWindow();
+      storageWindow.addEventListener('storage', syncStorage);
+    }
     // The server sends an initial resync; it owns bootstrap and reconnect reads.
     client.subscribe(receive, online => {
       streamOnline = online;
@@ -897,7 +998,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     agentTimer = setInterval(refreshAgents, 2000);
     if (typeof document !== 'undefined') viewerDocument().addEventListener('visibilitychange', refreshUsage);
   }
-  function dispose() { if (!alive) return; invalidate(); alive = false; client.dispose(); for (const item of uploadQueue.splice(0)) item.resolve(); clearTimeout(toastTimer); clearTimeout(restartTimer); clearInterval(usageTimer); clearInterval(agentTimer); if (typeof document !== 'undefined') viewerDocument().removeEventListener('visibilitychange', refreshUsage); }
+  function dispose() { if (!alive) return; invalidate(); alive = false; client.dispose(); for (const item of uploadQueue.splice(0)) item.resolve(); clearTimeout(toastTimer); clearTimeout(restartTimer); clearInterval(usageTimer); clearInterval(agentTimer); if (typeof document !== 'undefined') viewerDocument().removeEventListener('visibilitychange', refreshUsage); storageWindow?.removeEventListener('storage', syncStorage); storageWindow = undefined; }
   async function loadReferences(id=state.currentId) {
     if(!alive || !state.entities[id])return;
     return refresh('references:'+id,async()=>{
@@ -922,6 +1023,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     await selectThread(sourceThreadId);if(state.currentId===sourceThreadId){state.targetTurn=position?.turnId || '';state.targetItem=position?.itemId || '';}
   }
   return {
+    activityAt, markAllRead,
     apiUrl: (path: string) => client.url?.(path) || '/api' + path, hostName: options.hostName || '', remote: !!options.remote, stashDrafts,
     readDefaultPermissions:()=>client.request<{mode:'auto'|'manual';networkAccess:boolean}>('/permissions/default'),
     saveDefaultPermissions:(patch:'auto'|'manual'|{mode?:'auto'|'manual';networkAccess?:boolean})=>client.request<{mode:'auto'|'manual';networkAccess:boolean}>('/permissions/default',typeof patch==='string'?{mode:patch}:patch,undefined,'PUT'),

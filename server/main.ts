@@ -1399,7 +1399,16 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         if (cached) mergeMetadata(cached, t, previousNames.get(t.id));
         data.push({ ...browserThread({ ...t, ...cached },false), projectRoot: root, turns: undefined });
       }
-      if(!url.searchParams.get('cursor'))for(const t of hybrid.list())if(!t.hybrid?.agent&&!data.some(v=>v.id===t.id)){try{await directory(t.cwd,roots);data.push({...t,turns:undefined});}catch{}}
+      if (!url.searchParams.get('cursor')) for (const t of hybrid.list()) {
+        if (t.hybrid?.agent || data.some(v => v.id === t.id)) continue;
+        try {
+          await directory(t.cwd, roots);
+          const root = projects.get(t.cwd) || await projectRoot(t.cwd, roots);
+          projects.set(t.cwd, root);
+          data.push({ ...t, projectRoot: root, turns: undefined });
+        } catch { /* unavailable or out of authorized roots */ }
+      }
+      data.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
       return json(res, { data, nextCursor: result.nextCursor, runtimeErrors:result.runtimeErrors, online, runtimes:runtimes() });
     }
     if (p === '/api/threads' && req.method === 'POST') {

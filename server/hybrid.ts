@@ -248,7 +248,7 @@ export class HybridSessions extends EventEmitter {
     if(t.id===c.active){
       const switched=c.snapshot.runtimeId!==c.bindings.find(b=>b.sessionId===t.id)!.runtimeId;
       const reset=switched?{contextManagement:undefined,goal:null,goalError:undefined,configOptions:undefined,settings:undefined,tokenUsage:undefined,approvalsReviewer:undefined,runtimeError:undefined,executionUncertain:false}:{};
-      const {id,turns:ignored,...rawMetadata}=t;const metadata=copy(rawMetadata);c.snapshot={...c.snapshot,...reset,...metadata,goalError:metadata.goalError,name:c.snapshot.name??metadata.name,preview:c.snapshot.preview||metadata.preview,id:c.id,turns};
+      const {id,turns:ignored,...rawMetadata}=t;const metadata=copy(rawMetadata);c.snapshot={...c.snapshot,...reset,...metadata,updatedAt:Math.max(c.snapshot.updatedAt||0,metadata.updatedAt||0),goalError:metadata.goalError,name:c.snapshot.name??metadata.name,preview:c.snapshot.preview||metadata.preview,id:c.id,turns};
       c.snapshot.runtimeId=c.bindings.find(b=>b.sessionId===t.id)!.runtimeId;
       c.snapshot.capabilities=runtimeCapabilities(c.snapshot.runtimeId);
     }

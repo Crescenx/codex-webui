@@ -12,6 +12,11 @@ const nodes = computed(() => props.fleet.nodes.filter(node => !host.value || nod
 const rows = computed(() => nodes.value.flatMap(node => node.store.threads.value.map(thread => ({ node, thread, status: node.store.status(thread) }))));
 const running = computed(() => rows.value.filter(row => row.status[0] === 'running').length);
 const attention = computed(() => rows.value.filter(row => row.status[0] === 'attention').length);
+function compareActivity(a: (typeof rows.value)[number], b: (typeof rows.value)[number]) {
+  return (b.node.store.activityAt(b.thread) - a.node.store.activityAt(a.thread))
+    || ((b.thread.updatedAt || 0) - (a.thread.updatedAt || 0))
+    || b.thread.id.localeCompare(a.thread.id);
+}
 const groups = computed(() => {
   const result = new Map<string, { key: string; name: string; path: string; hostName: string; rows: typeof rows.value }>();
   const search = query.value.trim().toLocaleLowerCase();
@@ -22,7 +27,9 @@ const groups = computed(() => {
     if (!result.has(key)) result.set(key, { key, path, name: path.split('/').at(-1) || path, hostName: row.node.info.name, rows: [] });
     result.get(key)!.rows.push(row);
   }
-  return [...result.values()];
+  const grouped = [...result.values()];
+  for (const group of grouped) group.rows.sort(compareActivity);
+  return grouped.sort((a, b) => compareActivity(a.rows[0]!, b.rows[0]!));
 });
 const loading = computed(() => nodes.value.some(node => node.store.state.listLoading || node.store.state.moreLoading));
 const errors = computed(() => nodes.value.map(node => node.store.state.listError).filter(Boolean));

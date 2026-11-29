@@ -37,7 +37,7 @@ async function fixture(page: Page, projectFor: (i: number) => number, count: num
     staticDir: process.env.VIEWER_TEST_STATIC_DIR ? path.resolve(process.env.VIEWER_TEST_STATIC_DIR) : undefined });
   await page.setViewportSize({ width: 1920, height: 1080 }); await page.goto(app.launchUrl);
   return {
-    app, records, requests, durations, peak: () => peak,
+    app, adapter, records, requests, durations, peak: () => peak,
     hold: () => { gate = new Promise<void>(resolve => { release = resolve; }); },
     release: () => { release(); gate = undefined; },
     fail: (value: boolean) => { fail = value; }, empty: (value: boolean) => { empty = value; },
@@ -45,6 +45,79 @@ async function fixture(page: Page, projectFor: (i: number) => number, count: num
   };
 }
 
+test('a small project can load more history directly from its overview', async ({ page }) => {
+  const h = await fixture(page, i => i === 0 || i >= 50 ? 0 : 1, 54);
+  try {
+    const project = page.locator('.project').filter({ has: page.locator('.project-name', { hasText: 'project-0' }) });
+    await expect(project.locator('.thread')).toHaveCount(1);
+    await expect(project.locator('.project-more')).toHaveText('查看更多历史会话 →');
+    await project.locator('.project-more').click();
+    await expect(page.locator('#all-projects')).toBeVisible();
+    await expect(page.locator('.project')).toHaveCount(1);
+    await expect(project.locator('.thread')).toHaveCount(5);
+    await expect(page.locator('#more')).toBeHidden();
+    expect(h.requests).toEqual([0, 50]);
+  } finally { await h.stop(); }
+});
+
+test('overview loads past capped pages on click and leaves the cursor alone when scrolled', async ({ page }) => {
+  const h = await fixture(page, i => i < 36 ? Math.floor(i / 6) : i < 100 ? 6 : 7, 105);
+  try {
+    await expect(page.locator('.thread')).toHaveCount(42);
+    const scroll = await page.locator('#threads').evaluate(async el => {
+      el.scrollTop = el.scrollHeight;
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      return el.scrollTop;
+    });
+    expect(scroll).toBeGreaterThan(0);
+    expect(h.requests).toEqual([0]);
+
+    await page.locator('#more').click();
+    await expect(page.locator('.thread')).toHaveCount(47);
+    await expect(page.locator('#more')).toBeHidden();
+    await expect(page.locator('.project')).toHaveCount(8);
+    expect(h.requests).toEqual([0, 50, 100]);
+    expect(h.peak()).toBe(1);
+  } finally { await h.stop(); }
+});
+
+test('recent visits reorder rows and projects across reload and opening clears skewed unread updates', async ({ page }) => {
+  const browserTime = Date.now() - 600_000;
+  await page.clock.setFixedTime(browserTime);
+  const h = await fixture(page, i => i < 3 ? 0 : 1, 6);
+  try {
+    const first = page.locator('.project').first().locator('.thread').first();
+    const background = page.locator('[data-thread-id="listed-0"]');
+    const old = page.locator('[data-thread-id="listed-5"]');
+    await expect(first).toHaveAttribute('data-thread-id', 'listed-0');
+    await expect(page.locator('.thread-state.unread')).toHaveCount(0);
+    await old.click();
+    await expect(page.locator('#send')).toBeEnabled();
+    await expect(first).toHaveAttribute('data-thread-id', 'listed-5');
+    await page.reload();
+    await expect(first).toHaveAttribute('data-thread-id', 'listed-5');
+    await expect(page.locator('.thread-state.unread')).toHaveCount(0);
+
+    await expect(page.locator('#connection')).toHaveText('已连接');
+    const origin = new URL(page.url()).origin;
+    const opened = await page.request.post(origin + '/api/threads/listed-0/open', { headers: { Origin: origin }, data: {} });
+    expect(opened.ok(), await opened.text()).toBe(true);
+    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/threads');
+    h.adapter.emit('notice', { method: 'turn/completed', params: { threadId: 'listed-0', turn: { id: 'background', status: 'completed', items: [] } } });
+    const result = await (await refreshed).json() as { data: Thread[] };
+    expect(result.data.find(t => t.id === 'listed-0')?.updatedAt).toBeGreaterThan(browserTime / 1000 + 500);
+    await expect(background.locator('.unread')).toHaveCount(1);
+    await background.click();
+    await expect(page.locator('#send')).toBeEnabled();
+    await old.click();
+    await expect(old).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('#send')).toBeEnabled();
+    await expect(background.locator('.unread')).toHaveCount(0);
+    await page.reload();
+    await expect(background).toBeVisible();
+    await expect(background.locator('.unread')).toHaveCount(0);
+  } finally { await h.stop(); }
+});
 
 test('Windows directory casing shares one project group while Linux casing remains distinct', async ({page}) => {
   const h=await fixture(page,i=>i,4);

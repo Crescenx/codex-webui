@@ -42,6 +42,27 @@ test('hybrid checkpoints migrate legacy history and persist only changed items',
   }finally{await hybrid.stop();db.close();await rm(dir,{recursive:true,force:true});}
 });
 
+test('stale observations and switching back to an older binding preserve the hybrid timestamp',async()=>{
+  const dir=await mkdtemp('/tmp/viewer-hybrid-timestamp-');
+  const codex:Thread={id:'codex-thread',cwd:dir,updatedAt:100,status:{type:'idle'}};
+  const antigravity:Thread={id:'agy:thread',cwd:dir,runtimeId:'antigravity',updatedAt:200,status:{type:'idle'}};
+  const hybrid=new HybridSessions(dir+'/hybrid.sqlite',{
+    load:async id=>{assert.equal(id===codex.id||id===antigravity.id,true);return id===codex.id?codex:antigravity;},
+    create:async runtime=>{assert.equal(runtime,'antigravity');return antigravity;},
+    recover:async()=>{throw Error('unexpected recovery');},ready:()=>true,authorize:async cwd=>cwd,
+  });
+  try{
+    await hybrid.selectModel(codex.id,{model:'antigravity/test',effort:null,mode:'default'});
+    assert.equal(hybrid.cached(codex.id).updatedAt,200);
+    await hybrid.selectModel(codex.id,{model:'gpt-test',effort:null,mode:'default'});
+    assert.equal(hybrid.cached(codex.id).hybrid?.activeSessionId,codex.id);
+    assert.equal(hybrid.cached(codex.id).updatedAt,200);
+    hybrid.observe({...codex,updatedAt:300});
+    hybrid.observe(codex);
+    assert.equal(hybrid.cached(codex.id).updatedAt,300);
+  }finally{await hybrid.stop();await rm(dir,{recursive:true,force:true});}
+});
+
 test('retired runtime APIs and removed /agents routes reject requests while Codex creation remains available',async()=>{
   const dir=await mkdtemp('/tmp/viewer-retired-runtime-'),f=await fixture(dir);
   try{

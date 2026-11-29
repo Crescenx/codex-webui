@@ -10,11 +10,12 @@ function deferred<T>() { let resolve!: (value: T) => void, reject!: (error: unkn
 const thread = (id: string): Thread => ({ id, cwd: '/tmp/' + id, name: id, status: { type: 'idle' }, settings: { model: 'mock', effort: null, mode: 'default' }, turns: [] });
 const snapshot = (id: string, seq = 0): Snapshot => ({ thread: thread(id), requests: [], seq });
 const catalog = { models: [{ model: 'mock', displayName: 'Mock', supportedReasoningEfforts: [], defaultReasoningEffort: null }], modes: [{ mode: 'default', name: '普通' }], skills: [], errors: {}, skillErrors: [] };
-function setup(nextCursor: string | null = null) {
+function setup(nextCursor: string | null = null, {
+  saved = new Map<string, string>(), storagePrefix = '', records = [thread('a'), thread('b')],
+} = {}) {
   const pending: { path: string; data: unknown; signal?: AbortSignal; job: ReturnType<typeof deferred<unknown>> }[] = [];
   let listener: (n: Update, eventId: string) => void = () => {};
   let subscriptions = 0, disposals = 0;
-  const records = [thread('a'), thread('b')];
   const held = new Set<string>();
   const calls: string[] = [];
   const client = createClient();
@@ -29,16 +30,246 @@ function setup(nextCursor: string | null = null) {
   };
   client.subscribe = update => { subscriptions++; listener = update; update({ method: 'viewer/resync', params: { online: true } }, 'one:0'); };
   client.dispose = () => { disposals++; };
-  const saved = new Map<string, string>();
-  const store = createViewerStore(client, { getItem: k => saved.get(k) ?? null, setItem: (k,v) => { saved.set(k,v); }, removeItem: k => { saved.delete(k); } });
+  const store = createViewerStore(client, {
+    getItem: k => saved.get(storagePrefix + k) ?? null,
+    setItem: (k,v) => { saved.set(storagePrefix + k,v); },
+    removeItem: k => { saved.delete(storagePrefix + k); },
+  }, { storagePrefix });
   store.start();
-  return { store, pending, held, records, calls, emit: (n: Update, epoch = 'one') => {
+  return { store, pending, held, records, calls, saved, emit: (n: Update, epoch = 'one') => {
     const record = records.find(t => t.id === n.params.threadId);
     if (record && n.method === 'thread/name/updated') record.name = n.params.threadName as string;
     listener(n, epoch + ':' + (n.seq ?? 0));
   }, counts: () => ({ subscriptions, disposals }) };
 }
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+async function select(h: ReturnType<typeof setup>, id: string) {
+  const opening = h.store.selectThread(id);
+  h.pending.findLast(p => p.path === '/threads/' + id + '/open')!.job.resolve({
+    ...snapshot(id), thread: structuredClone(h.records.find(t => t.id === id)!),
+  });
+  await opening;
+}
+
+test('first list establishes a read baseline while later background completions are unread', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = setup(null, { records: [{ ...thread('a'), updatedAt: 100 }, { ...thread('b'), updatedAt: 900 }] });
+  try {
+    await tick();
+    assert.equal(h.saved.get('viewer-read-baseline'), '900');
+    assert.deepEqual(h.store.threads.value.map(t => h.store.status(t)[0]), ['idle', 'idle']);
+    t.mock.timers.tick(1000);
+    h.emit({ method: 'turn/completed', params: { threadId: 'b', turn: { id: 'done', status: 'completed', items: [] } }, seq: 1 });
+    await tick();
+    assert.equal(h.store.status(h.store.state.entities.b)[0], 'unread');
+  } finally { h.store.dispose(); }
+});
+
+test('opening a thread ahead of the browser clock keeps it read after switching away', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = setup();
+  try {
+    await tick();
+    h.records[0].updatedAt = 1600;
+    await h.store.loadThreads();
+    const status = () => h.store.status(h.store.state.entities.a)[0];
+    assert.equal(status(), 'unread');
+    await select(h, 'a');
+    await select(h, 'b');
+    assert.equal(status(), 'idle');
+    assert.equal(JSON.parse(h.saved.get('viewer-read')!).a, 1600);
+  } finally { h.store.dispose(); }
+});
+
+test('resync, list refresh, and hybrid events keep the viewed thread read', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = setup();
+  try {
+    await tick();
+    await select(h, 'a');
+    h.records[0].updatedAt = 1600;
+    const resync = h.store.resync();
+    h.pending.findLast(p => p.path === '/threads/a/open')!.job.resolve({ ...snapshot('a'), thread: structuredClone(h.records[0]) });
+    await resync;
+    assert.equal(h.store.state.read.a, 1600);
+    h.records[0].updatedAt++;
+    await h.store.loadThreads();
+    assert.equal(h.store.state.read.a, 1601);
+    for (const [index, method] of ['viewer/hybridChanged', 'viewer/hybridMetadata'].entries()) {
+      h.records[0].updatedAt++;
+      h.emit({ method, params: { threadId: 'a', thread: structuredClone(h.records[0]) }, seq: index + 1 });
+      assert.equal(h.store.state.read.a, h.records[0].updatedAt);
+    }
+    await select(h, 'b');
+    assert.equal(h.store.status(h.store.state.entities.a)[0], 'idle');
+  } finally { h.store.dispose(); }
+});
+
+test('fast switching and a failed open still mark the old thread read and visited', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = setup();
+  try {
+    await tick();
+    h.records[0].updatedAt = 1600;
+    await h.store.loadThreads();
+    const opening = h.store.selectThread('a');
+    await select(h, 'b');
+    assert.equal(h.store.status(h.store.state.entities.a)[0], 'idle');
+    h.pending.find(p => p.path === '/threads/a/open')!.job.reject(new Error('open unavailable'));
+    await opening;
+    assert.equal(h.store.status(h.store.state.entities.a)[0], 'idle');
+    assert.ok(h.store.state.visited.a > 1600);
+  } finally { h.store.dispose(); }
+});
+
+test('cross-tab writes merge newer markers and sync only matching host keys', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const target = new EventTarget(), documentBefore = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    defaultView: target, addEventListener() {}, removeEventListener() {},
+  } });
+  const prefix = 'viewer-host:remote:', saved = new Map<string, string>();
+  const h = setup(null, { saved, storagePrefix: prefix });
+  const storageEvent = (key: string | null) => target.dispatchEvent(Object.assign(new Event('storage'), { key }));
+  try {
+    await tick();
+    await select(h, 'b');
+    saved.set(prefix + 'viewer-read', JSON.stringify({ a: 1800, b: 1900 }));
+    saved.set(prefix + 'viewer-visited', JSON.stringify({ a: 2000, b: 2100 }));
+    await select(h, 'a');
+    assert.deepEqual(JSON.parse(saved.get(prefix + 'viewer-read')!), { a: 1800, b: 1900 });
+    assert.deepEqual(JSON.parse(saved.get(prefix + 'viewer-visited')!), { a: 2100.001, b: 2100 });
+
+    saved.set(prefix + 'viewer-read', JSON.stringify({ a: 1750, b: 2200 }));
+    storageEvent('viewer-read');
+    assert.equal(h.store.state.read.b, 1900);
+    storageEvent(prefix + 'viewer-read');
+    assert.deepEqual(h.store.state.read, { a: 1800, b: 2200 });
+    saved.set(prefix + 'viewer-visited', JSON.stringify({ a: 1800, b: 2300 }));
+    saved.set(prefix + 'viewer-read-baseline', '1700');
+    storageEvent(null);
+    assert.deepEqual(h.store.state.visited, { a: 2100.001, b: 2300 });
+    assert.equal(h.store.state.readBaseline, 1700);
+    h.store.dispose();
+    saved.set(prefix + 'viewer-read-baseline', '2400');
+    storageEvent(null);
+    assert.equal(h.store.state.readBaseline, 1700);
+  } finally {
+    h.store.dispose();
+    if (documentBefore) Object.defineProperty(globalThis, 'document', documentBefore);
+    else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('mark all read persists a baseline across reload and clears individual markers', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = setup();
+  try {
+    await tick();
+    h.records[0].updatedAt = 1500;
+    h.records[1].updatedAt = 1600;
+    await h.store.loadThreads();
+    assert.deepEqual(h.store.threads.value.map(t => h.store.status(t)[0]), ['unread', 'unread']);
+    h.store.markAllRead();
+    assert.deepEqual(h.store.threads.value.map(t => h.store.status(t)[0]), ['idle', 'idle']);
+    assert.equal(h.saved.get('viewer-read-baseline'), '1600');
+    assert.equal(h.saved.get('viewer-read'), '{}');
+    const reloaded = setup(null, { saved: h.saved, records: h.records });
+    try {
+      await tick();
+      assert.deepEqual(reloaded.store.threads.value.map(t => reloaded.store.status(t)[0]), ['idle', 'idle']);
+    } finally { reloaded.store.dispose(); }
+  } finally { h.store.dispose(); }
+});
+
+test('recent visits outrank skewed server timestamps and remain bounded across reload', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const h = setup(null, { records: [{ ...thread('a'), updatedAt: 900 }, { ...thread('b'), updatedAt: 1600 }] });
+  try {
+    await tick();
+    const seed = Object.fromEntries(Array.from({ length: 1005 }, (_, i) => ['old-' + i, i + 1]));
+    h.saved.set('viewer-visited', JSON.stringify({ ...seed, invalid: '3000', negative: -1 }));
+    await select(h, 'a');
+    const visit = h.store.activityAt(h.records[0]);
+    assert.ok(visit > h.store.activityAt(h.records[1]));
+    assert.equal(Object.keys(h.store.state.visited).length, 1000);
+    assert.equal(h.store.state.visited['old-5'], undefined);
+    assert.equal(h.store.state.visited['old-6'], 7);
+    assert.equal(h.store.state.visited.invalid, undefined);
+    const reloaded = setup(null, { saved: h.saved, records: h.records });
+    try {
+      await tick();
+      assert.equal(reloaded.store.activityAt(h.records[0]), visit);
+      assert.ok(reloaded.store.activityAt(h.records[0]) > reloaded.store.activityAt(h.records[1]));
+    } finally { reloaded.store.dispose(); }
+  } finally { h.store.dispose(); }
+});
+
+test('invalid pagination cursor is replaced by a new first-page cursor', async () => {
+  const h = setup('page2');
+  try {
+    await tick();
+    const firstPage = h.store.loadThreads(true);
+    h.pending[0].job.resolve({ data: [thread('older')], nextCursor: 'stale' });
+    await firstPage;
+    const failedPage = h.store.loadThreads(true);
+    h.pending[1].job.reject(new Error('Invalid cursor'));
+    await failedPage;
+    assert.equal(h.store.state.listError, 'Invalid cursor');
+    assert.equal(h.store.state.cursor, 'stale');
+    await h.store.loadThreads();
+    assert.equal(h.store.state.cursor, 'page2');
+    assert.equal(h.store.state.listError, '');
+    const recovered = h.store.loadThreads(true);
+    assert.equal(h.pending[2].path, '/threads?cursor=page2');
+    h.pending[2].job.resolve({ data: [thread('recovered')], nextCursor: null });
+    await recovered;
+    assert.ok(h.store.state.ids.includes('recovered'));
+  } finally { h.store.dispose(); }
+});
+
+test('server-behind-browser clock skew still surfaces new background completions without false unread history', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 2_000_000 });
+  const h = setup(null, { records: [{ ...thread('a'), updatedAt: 1500 }, { ...thread('b'), updatedAt: 1400 }] });
+  try {
+    await tick();
+    assert.equal(h.store.state.readBaseline, 1500);
+    assert.deepEqual(h.store.threads.value.map(item => h.store.status(item)[0]), ['idle', 'idle']);
+    h.records[1].updatedAt = 1510;
+    await h.store.loadThreads();
+    assert.equal(h.store.status(h.store.state.entities.b)[0], 'unread');
+    await select(h, 'b');
+    await select(h, 'a');
+    assert.equal(h.store.status(h.store.state.entities.b)[0], 'idle');
+    h.records[1].updatedAt = 1520;
+    await h.store.loadThreads();
+    assert.equal(h.store.status(h.store.state.entities.b)[0], 'unread');
+    h.store.markAllRead();
+    assert.equal(h.store.state.readBaseline, 1520);
+    assert.equal(h.store.status(h.store.state.entities.b)[0], 'idle');
+    h.records[1].updatedAt = 1530;
+    await h.store.loadThreads();
+    assert.equal(h.store.status(h.store.state.entities.b)[0], 'unread');
+  } finally { h.store.dispose(); }
+});
+
+test('dual-runtime invalid cursor returned in runtimeErrors recovers on first-page refresh', async () => {
+  const h = setup('page2');
+  try {
+    await tick();
+    const firstPage = h.store.loadThreads(true);
+    h.pending[0].job.resolve({ data: [thread('older')], nextCursor: 'stale-composite' });
+    await firstPage;
+    const partialFail = h.store.loadThreads(true);
+    h.pending[1].job.resolve({ data: [], nextCursor: 'stale-composite', runtimeErrors: { antigravity: 'invalid cursor' } });
+    await partialFail;
+    assert.match(h.store.state.listError, /invalid cursor/i);
+    await h.store.loadThreads();
+    assert.equal(h.store.state.cursor, 'page2');
+    assert.equal(h.store.state.listError, '');
+  } finally { h.store.dispose(); }
+});
 
 test('native execution uncertainty gates sends even without a top-level uncertain flag',async()=>{
   const h=setup();

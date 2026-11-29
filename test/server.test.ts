@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, symlink, rm, writeFile } from 'node:fs/promises';
 import { get } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,6 +36,44 @@ test('authentication renews both deadlines on access, but never revives an expir
     assert.equal(expired.headers.get('set-cookie'), null);
     assert.match((await expired.json()).error, /登录已过期/);
   } finally { t.mock.restoreAll(); await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('thread listing sorts merged timestamps and resolves an appended hybrid project root', async () => {
+  const dir = await mkdtemp('/tmp/viewer-thread-order-');
+  const root = path.join(dir, 'project'), cwd = path.join(root, 'native'), hybridCwd = path.join(root, 'hybrid');
+  const dataDir = path.join(dir, 'data'), stateFile = path.join(dir, 'codex.json');
+  let app: Awaited<ReturnType<typeof serve>> | undefined;
+  try {
+    await Promise.all([mkdir(cwd, { recursive: true }), mkdir(hybridCwd, { recursive: true }), mkdir(dataDir)]);
+    execFileSync('git', ['init', '--quiet', root]);
+    const native: Thread = { id: 'native', cwd, updatedAt: 20, status: { type: 'idle' }, turns: [] };
+    const cached: Thread = { ...native, id: 'cached', updatedAt: 10 };
+    const snapshot: Thread = { ...native, id: 'hybrid', cwd: hybridCwd, projectRoot: hybridCwd, updatedAt: 30 };
+    await writeFile(stateFile, JSON.stringify({ threads: [native, cached], next: 0 }));
+    const db = new DatabaseSync(path.join(dataDir, 'hybrid.sqlite'));
+    try {
+      db.exec('CREATE TABLE conversations(id TEXT PRIMARY KEY,data TEXT NOT NULL)');
+      db.prepare('INSERT INTO conversations VALUES (?,?)').run(snapshot.id, JSON.stringify({
+        id: snapshot.id, active: snapshot.id, bindings: [{ runtimeId: 'codex', sessionId: snapshot.id, cursor: 0 }],
+        snapshot, handoffs: [], inherited: [],
+      }));
+    } finally { db.close(); }
+    const adapter = new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')], env: { ...process.env, VIEWER_FAKE_STATE: stateFile } });
+    app = await serve({ roots: [root], dataDir, runtimeDir: path.join(dir, 'run'), port: 0, adapter });
+    const { origin, launchUrl } = app;
+    const cookie = (await fetch(launchUrl, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0];
+    const opened = await fetch(`${origin}/api/threads/${cached.id}/open`, { method: 'POST', headers: { cookie, origin, 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(opened.status, 200);
+    await opened.json();
+    await adapter.call('mock/turn', { threadId: cached.id });
+    const response = await fetch(`${origin}/api/threads`, { headers: { cookie } });
+    assert.equal(response.status, 200);
+    const { data } = await response.json() as { data: Thread[] };
+    assert.deepEqual(data.map(t => t.id), [cached.id, snapshot.id, native.id]);
+    assert.ok(data[0].updatedAt! > snapshot.updatedAt!);
+    assert.deepEqual(data.slice(1).map(t => t.updatedAt), [snapshot.updatedAt, native.updatedAt]);
+    assert.deepEqual(data.map(t => t.projectRoot), [root, root, root]);
+  } finally { await app?.stop(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test('native disconnect invalidates the cached running turn and pending approvals', async () => {

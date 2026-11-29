@@ -29,8 +29,10 @@ test('desktop workspace keeps one navigation scroller, compact rows and reachabl
     expect(await page.locator('.project-sessions').evaluateAll(els => els.every(el => getComputedStyle(el).overflowY !== 'auto'))).toBe(true);
     await page.locator('.project-more').first().click(); await expect(page.locator('.thread')).toHaveCount(30);
     await page.locator('[data-thread-id="listed-29"]').click(); await expect(page.locator('#send')).toBeEnabled();
-    await page.locator('#all-projects').click(); await expect(page.locator('.thread')).toHaveCount(19);
-    await expect(page.locator('[data-thread-id="listed-29"]')).toHaveAttribute('aria-current', 'page');
+    await page.locator('#all-projects').click(); await expect(page.locator('.thread')).toHaveCount(18);
+    const firstThread = page.locator('.project').first().locator('.thread').first();
+    await expect(firstThread).toHaveAttribute('data-thread-id', 'listed-29');
+    await expect(firstThread).toHaveAttribute('aria-current', 'page');
     await page.locator('#search').fill('研究会话 8'); await expect(page.locator('.thread')).toHaveCount(11); await page.locator('#search').fill('');
     await page.route('**/api/controls?*', async route => {
       const response = await route.fetch(), data = await response.json();

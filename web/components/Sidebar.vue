@@ -19,7 +19,7 @@ const query = ref('');
 const scope = ref(''), autoBlocked = ref(false);
 const positions = new Map<string, number>();
 const nav = ref<HTMLElement>(), more = ref<HTMLElement>(), loading = ref(false);
-let observer: IntersectionObserver | undefined, generation = 0;
+let observer: IntersectionObserver | undefined, generation = 0, activeLoad: Promise<void> | undefined;
 const logo = new URL('../assets/icon.png', import.meta.url).href;
 const groups = computed(() => {
   const projects = new Map<string, { root: string; hostId: string; hostName: string; owner: typeof store; members: (typeof threads.value)[number][] }>();
@@ -33,11 +33,18 @@ const groups = computed(() => {
   const search = query.value.trim().toLowerCase();
   return [...projects].map(([key, group]) => {
     const { root, members, owner } = group;
-    members.sort((a,b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    members.sort((a, b) => (owner.activityAt(b) - owner.activityAt(a))
+      || ((b.updatedAt || 0) - (a.updatedAt || 0))
+      || b.id.localeCompare(a.id));
     const visible = members.filter(t => `${threadTitle(t)} ${t.cwd} ${root} ${group.hostName}`.toLowerCase().includes(search));
     const waiting = members.filter(t => owner.status(t)[0] === 'attention').length, running = members.filter(t => owner.status(t)[0] === 'running').length;
     return { ...group, key, visible, waiting, running };
-  }).sort((a,b) => (b.members[0]?.updatedAt || 0) - (a.members[0]?.updatedAt || 0));
+  }).sort((a, b) => {
+    const aTop = a.visible[0] || a.members[0], bTop = b.visible[0] || b.members[0];
+    return ((bTop ? b.owner.activityAt(bTop) : 0) - (aTop ? a.owner.activityAt(aTop) : 0))
+      || ((bTop?.updatedAt || 0) - (aTop?.updatedAt || 0))
+      || a.key.localeCompare(b.key);
+  });
 });
 const visibleGroups = computed(() => groups.value.filter(g => (!scope.value || g.key === scope.value) && g.visible.length));
 const paginationOwners = computed(() => scope.value ? groups.value.filter(g => g.key === scope.value).map(g => g.owner) : nodes.value.map(node => node.store));
@@ -55,27 +62,46 @@ async function loadMore(automatic = false) {
   if (loading.value) return;
   const own = ++generation, root = scope.value, search = query.value, before = shownCount();
   loading.value = true;
-  try {
-    do {
-      const ready = paginationReady.value.filter(owner => !automatic || !owner.remote || owner.state.connection === '已连接');
-      if (!ready.length) break;
-      await Promise.all(ready.map(owner => owner.loadThreads(true)));
-      await nextTick();
-      if (own !== generation || root !== scope.value || search !== query.value) break;
-      if (ready.some(owner => owner.state.listError) || shownCount() > before) break;
-    } while (root && moreAvailable.value);
-  } finally {
-    loading.value = false;
-    if (own === generation) autoBlocked.value = shownCount() <= before;
-  }
+  let job!: Promise<void>;
+  job = (async () => {
+    try {
+      do {
+        const ready = paginationReady.value.filter(owner => !automatic || !owner.remote || owner.state.connection === '已连接');
+        if (!ready.length) break;
+        await Promise.all(ready.map(owner => owner.loadThreads(true)));
+        await nextTick();
+        if (own !== generation || root !== scope.value || search !== query.value) break;
+        if (ready.some(owner => owner.state.listError) || shownCount() > before) break;
+      } while (moreAvailable.value);
+    } finally {
+      loading.value = false;
+      if (own === generation) autoBlocked.value = shownCount() <= before;
+      if (activeLoad === job) activeLoad = undefined;
+    }
+  })();
+  activeLoad = job;
+  return job;
 }
 function checkOuter() {
+  if (!props.flat && !scope.value) return;
   const el = nav.value, sentinel = more.value;
   if (!el || !sentinel || !el.clientHeight || query.value || autoBlocked.value || paginationError.value) return;
   // Short lists have explicit buttons. Capped/collapsed projects must not drain history.
   if (el.scrollHeight <= el.clientHeight + 1 && threads.value.length) return;
   if (sentinel.getBoundingClientRect().top < el.getBoundingClientRect().bottom + 80) void loadMore(true);
 }
+async function openProject(g: (typeof groups.value)[number]) {
+  const beforeCount = g.members.length;
+  const needsFetch = beforeCount <= sessions(g).length && Boolean(g.owner.state.cursor);
+  scope.value = g.key;
+  if (needsFetch) {
+    await nextTick();
+    if (activeLoad) await activeLoad.catch(() => {});
+    const currentGroup = groups.value.find(item => item.key === g.key);
+    if (scope.value === g.key && currentGroup && currentGroup.members.length <= beforeCount && currentGroup.owner.state.cursor) await loadMore();
+  }
+}
+function markAllRead() { for (const node of nodes.value) node.store.markAllRead(); }
 function toggleProject(g: (typeof groups.value)[number]) { generation++; g.owner.toggleProject(g.root); }
 watch([scope, query], async ([root, search], [oldRoot, oldSearch]) => {
   generation++; autoBlocked.value = false;
@@ -119,7 +145,11 @@ async function notifications() { if ('Notification' in window) store.toast(await
           <div v-for="t in sessions(g)" :key="t.id" class="thread-row"><button class="thread" :data-thread-id="t.id" :class="{ selected: g.owner === store && t.id === store.state.currentId }" :aria-current="g.owner === store && t.id === store.state.currentId ? 'page' : undefined" :title="rowLabel(g, t)" :aria-label="rowLabel(g, t)" :disabled="busy" @click="select(g.hostId, t.id)">
             <strong>{{ threadTitle(t) }}</strong><span class="thread-state" :class="g.owner.status(t)[0]" aria-hidden="true">{{ { attention: '◆', running: '▶', failed: '▲', unread: '●', idle: '' }[g.owner.status(t)[0]] }}</span>
           </button><div class="thread-actions"><button type="button" class="quiet" :disabled="busy" :aria-label="'重命名 '+threadTitle(t)" title="重命名会话" @click="rename(g.hostId, t.id)">✎</button><button type="button" class="quiet" :disabled="busy" :aria-label="'删除 '+threadTitle(t)" title="删除会话" @click="deletion?.show(t.id, g.owner)">×</button></div></div>
-          <button v-if="!flat && !scope && !query.trim() && g.members.length > sessions(g).length" class="quiet project-more" @click="scope = g.key">查看全部已加载会话 · {{ g.members.length }} →</button>
+          <button v-if="!flat && !scope && !query.trim() && (g.members.length > sessions(g).length || g.owner.state.cursor)" class="quiet project-more" @click="openProject(g)">
+            {{ g.members.length > sessions(g).length
+              ? (g.owner.state.cursor ? `查看全部会话 · 已加载 ${g.members.length}+ →` : `查看全部会话 · ${g.members.length} →`)
+              : '查看更多历史会话 →' }}
+          </button>
         </div>
       </section>
       <div ref="more" class="thread-pagination">
@@ -127,7 +157,7 @@ async function notifications() { if ('Notification' in window) store.toast(await
         <button id="more" class="quiet" :hidden="!moreAvailable" :disabled="loading || !paginationReady.length" @click="loadMore()">{{ loading || paginationOwners.some(owner => owner.state.moreLoading) ? '加载中…' : paginationError ? '重试加载' : flat || scope ? '加载更早会话' : '加载更多项目与会话' }}</button>
       </div>
     </nav>
-    <footer><span id="connection" role="status">{{ store.state.connection }}</span><details v-if="!flat" class="sidebar-more"><summary>更多操作</summary><div><DefaultPermissions v-if="!embedded"/><DefaultModelPolicy v-if="!embedded"/><button id="refresh" class="quiet" @click="store.resync()">刷新会话</button><button id="notifications" class="quiet" @click="notifications">开启通知</button><button v-if="!embedded" id="restart-backend" class="quiet" :disabled="store.state.restarting || store.state.restartPending" :title="`重启 ${store.hostName || '本机'} 的 Viewer 和 Codex；运行中的任务须先结束`" @click="store.restartBackend()">{{ store.state.restarting || store.state.restartPending ? '正在重启…' : nodes.length > 1 ? '重启 ' + store.hostName + ' 后端' : '重启整个后端' }}</button></div></details></footer>
+    <footer><span id="connection" role="status">{{ store.state.connection }}</span><details v-if="!flat" class="sidebar-more"><summary>更多操作</summary><div><DefaultPermissions v-if="!embedded"/><DefaultModelPolicy v-if="!embedded"/><button id="refresh" class="quiet" @click="store.resync()">刷新会话</button><button id="mark-all-read" class="quiet" @click="markAllRead">全部标为已读</button><button id="notifications" class="quiet" @click="notifications">开启通知</button><button v-if="!embedded" id="restart-backend" class="quiet" :disabled="store.state.restarting || store.state.restartPending" :title="`重启 ${store.hostName || '本机'} 的 Viewer 和 Codex；运行中的任务须先结束`" @click="store.restartBackend()">{{ store.state.restarting || store.state.restartPending ? '正在重启…' : nodes.length > 1 ? '重启 ' + store.hostName + ' 后端' : '重启整个后端' }}</button></div></details></footer>
     <slot />
     <DeleteThreadDialog ref="deletion"/>
   </aside>

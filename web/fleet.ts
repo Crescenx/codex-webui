@@ -38,6 +38,7 @@ export function createFleet(storage: StorageIO = viewerWindow().localStorage) {
       const api = createClient(info.local ? '/api' : '/api/hosts/' + encodeURIComponent(info.id), { autoReconnect: info.local });
       const store = createViewerStore(api, info.local ? storage : hostStorage(storage, info.id), {
         hostName: info.name, remote: !info.local, reloadOnRestart: info.local,
+        storagePrefix: info.local ? '' : 'viewer-host:' + info.id + ':',
         sessionKey: info.local ? undefined : 'viewer-host:' + info.id + ':restart-drafts', beforeReload: stashDrafts,
       });
       nodes.push({ info, store, memory: createTranscriptMemory() });
