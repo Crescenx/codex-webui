@@ -113,3 +113,7 @@
 .viewer-mobile .diff-focus { width: calc(100vw - 16px); }
 .viewer-mobile .fleet-error { position: fixed; bottom: 10px; left: 12px; right: 12px; z-index: 10; }
 .viewer-mobile #toast { max-width: calc(100% - 32px); bottom: 20px; white-space: normal; }
+
+.viewer-mobile .standalone-onboarding { margin: 16px; padding: 24px; }
+.mobile-manage-nodes { white-space: nowrap; }
+.viewer-mobile .node-config textarea { font-size: 16px; }

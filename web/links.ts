@@ -12,6 +12,7 @@ export function installLinks(scope:HTMLElement,threadId:()=>string|undefined,rep
   hostName?: string;
   mobile?: boolean;
   downloadUrl?: (id:string,target:string)=>string;
+  downloadFile?: (id:string,target:string)=>Promise<void>;
 }) {
   const doc=scope.ownerDocument, win=doc.defaultView! as Window & typeof globalThis;
   const listeners = new AbortController(); let preview:AbortController|undefined;
@@ -31,10 +32,17 @@ export function installLinks(scope:HTMLElement,threadId:()=>string|undefined,rep
     card.append(act('复制路径 / URL',()=>{void win.navigator.clipboard.writeText(target).catch(report);}));
     if(el.dataset.file && !io.mobile)card.append(act(io.openLocalFile ? '在本机打开' : io.remote ? '在 ' + io.hostName + ' 上打开' : '使用系统默认应用打开',()=>{void open(target,id).catch(report);}));
     if(el.dataset.file && !io.mobile)card.append(act(io.openLocalFile ? '在本机文件夹中显示' : io.remote ? '在 ' + io.hostName + ' 的文件夹中显示' : '在文件夹中显示',()=>{void (io.openLocalFile ? io.openLocalFile(id,target,true) : io.revealFile(id,target)).catch(report);}));
-    if(el.dataset.file && !io.mobile && io.openLocalFile && io.remote)card.append(act('在 ' + io.hostName + ' 上打开',()=>{void io.openFile(id,target).catch(report);}));
+    if(el.dataset.file && !io.mobile && io.openLocalFile && io.remote && !io.downloadFile)card.append(act('在 ' + io.hostName + ' 上打开',()=>{void io.openFile(id,target).catch(report);}));
     if(el.dataset.file && !io.mobile && io.copyWindowsPath)card.append(act('复制 Windows 路径',()=>{void io.copyWindowsPath!(id,target).catch(report);}));
-    const download=el.dataset.file && io.downloadUrl ? doc.createElement('a') : undefined;
-    if(download){download.href=io.downloadUrl!(id,target);download.download='';download.textContent='下载到手机';card.append(download);}
+    let download: HTMLAnchorElement | HTMLButtonElement | undefined;
+    if (el.dataset.file && io.downloadUrl) {
+      const anchor = doc.createElement('a');
+      anchor.href = io.downloadUrl(id,target); anchor.download = ''; anchor.textContent = '下载到手机';
+      download = anchor;
+    } else if (el.dataset.file && io.downloadFile) {
+      download = act(io.mobile ? '下载到手机' : '下载文件', () => { void io.downloadFile!(id,target).catch(report); });
+    }
+    if (download) card.append(download);
     const send = el.dataset.file && io.sendFile ? act('发送至另一台机器',()=>{void io.sendFile!(id,target).catch(report);}) : undefined;
     if(send)card.append(send);
     showing=true;

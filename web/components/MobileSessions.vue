@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import type { FleetNavigation } from '../fleet.ts';
 import { threadTitle } from '../store.ts';
 import { workspacePath } from '../workspace-path.ts';
@@ -8,6 +8,9 @@ const props = defineProps<{ fleet: FleetNavigation }>();
 const emit = defineEmits<{ select: [hostId: string, threadId: string]; new: [] }>();
 const query = ref(''), host = ref('');
 const logo = new URL('../assets/icon.png', import.meta.url).href;
+watch(() => props.fleet.nodes.map(node => node.info.id), ids => {
+  if (host.value && !ids.includes(host.value)) host.value = '';
+});
 const nodes = computed(() => props.fleet.nodes.filter(node => !host.value || node.info.id === host.value));
 const rows = computed(() => nodes.value.flatMap(node => node.store.threads.value.map(thread => ({ node, thread, status: node.store.status(thread) }))));
 const running = computed(() => rows.value.filter(row => row.status[0] === 'running').length);
@@ -35,13 +38,14 @@ const loading = computed(() => nodes.value.some(node => node.store.state.listLoa
 const errors = computed(() => nodes.value.map(node => node.store.state.listError).filter(Boolean));
 const more = computed(() => nodes.value.some(node => node.store.state.cursor));
 async function loadMore() { await Promise.all(nodes.value.filter(node => node.store.state.cursor).map(node => node.store.loadThreads(true))); }
-async function refresh() { await Promise.all(nodes.value.map(node => node.store.resync())); }
+async function refresh() { await Promise.all(nodes.value.map(node => node.direct && !node.info.online ? props.fleet.reconnect(node.info.id) : node.store.resync())); }
 </script>
 
 <template>
   <section class="mobile-sessions" aria-label="会话列表">
     <header class="mobile-home-bar">
       <div class="mobile-brand"><img :src="logo" alt="" width="30" height="30"><span>Codex <small>Viewer</small></span></div>
+      <button v-if="fleet.manageNodes" type="button" class="quiet mobile-manage-nodes" aria-label="管理电脑" @click="fleet.manageNodes()">管理电脑</button>
       <button class="quiet mobile-icon-button" aria-label="刷新会话" :disabled="loading" @click="refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg></button>
       <button class="mobile-icon-button primary" aria-label="新建任务" @click="emit('new')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
     </header>

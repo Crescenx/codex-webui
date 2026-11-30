@@ -3,8 +3,8 @@ import { computed, inject, reactive, readonly } from 'vue';
 import type { DeepReadonly, InjectionKey } from 'vue';
 import { messageReceived, mergeThreadMetadata, reduceNotice, threadTitle, usageFrom, goalLabels } from '../shared/protocol.ts';
 import type { GoalUpdate, Item, NewThreadOptions, PendingRequest, Settings, Skill, Thread, Turn, Usage, UsageResetOutcome } from '../shared/protocol.ts';
-import { createClient } from './api.ts';
-import type { PermissionSettings, Attachment, Catalog, Directories, Preview, Snapshot, Update } from './api.ts';
+import { isAbsoluteApiBase, createClient } from './api.ts';
+import type { PermissionSettings, Attachment, Catalog, Directories, Preview, Snapshot, TicketTarget, Update } from './api.ts';
 import type { Watchdog, WatchdogConfig, WatchdogRun } from '../shared/watchdogs.ts';
 import { agentParent, agentTree, latestAgentAnswer, mergeAgentHistory } from '../shared/agents.ts';
 import type { Obj } from '../shared/protocol.ts';
@@ -981,7 +981,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     } catch (e) { if (alive && generation === connectionGeneration) throw e; }
   }
   function start(id = '') {
-    if (started || !alive) return;
+    if (started || !alive) return false;
     started = true;
     targetId = id;
     if (typeof document !== 'undefined' && (viewerDocument().defaultView || typeof window !== 'undefined')) {
@@ -997,6 +997,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     usageTimer = setInterval(refreshUsage, 60_000);
     agentTimer = setInterval(refreshAgents, 2000);
     if (typeof document !== 'undefined') viewerDocument().addEventListener('visibilitychange', refreshUsage);
+    return true;
   }
   function dispose() { if (!alive) return; invalidate(); alive = false; client.dispose(); for (const item of uploadQueue.splice(0)) item.resolve(); clearTimeout(toastTimer); clearTimeout(restartTimer); clearInterval(usageTimer); clearInterval(agentTimer); if (typeof document !== 'undefined') viewerDocument().removeEventListener('visibilitychange', refreshUsage); storageWindow?.removeEventListener('storage', syncStorage); storageWindow = undefined; }
   async function loadReferences(id=state.currentId) {
@@ -1024,6 +1025,11 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   return {
     activityAt, markAllRead,
+    crossOrigin: isAbsoluteApiBase(client.url?.('') || '/api'),
+    async downloadTicket(payload: TicketTarget) {
+      if (!client.downloadTicket) throw Error('当前电脑不支持下载凭证。');
+      return client.downloadTicket(payload);
+    },
     apiUrl: (path: string) => client.url?.(path) || '/api' + path, hostName: options.hostName || '', remote: !!options.remote, stashDrafts,
     readDefaultPermissions:()=>client.request<{mode:'auto'|'manual';networkAccess:boolean}>('/permissions/default'),
     saveDefaultPermissions:(patch:'auto'|'manual'|{mode?:'auto'|'manual';networkAccess?:boolean})=>client.request<{mode:'auto'|'manual';networkAccess:boolean}>('/permissions/default',typeof patch==='string'?{mode:patch}:patch,undefined,'PUT'),
@@ -1057,6 +1063,11 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     watchdogCatalog: (threadId:string)=>client.request<Catalog>('/controls?threadId='+encodeURIComponent(threadId)),
     toggleProject(root: string) { if (!alive) return; state.collapsed[root] = !state.collapsed[root]; save('viewer-projects', state.collapsed); },
     interrupt, restartBackend, reconnect,
+    directProbeStatus(error: string) {
+      if (!alive) return;
+      state.connection = error ? '已离线' : '连接中';
+      state.error = error;
+    },
     directories: (path?: string, signal?: AbortSignal) => client.request<Directories>('/directories' + (path ? '?path=' + encodeURIComponent(path) : ''), undefined, signal),
     newThreadOptions: (cwd: string, signal?: AbortSignal, runtimeId: RuntimeId = 'codex') => client.request<NewThreadOptions>('/thread-options?cwd=' + encodeURIComponent(cwd)+(runtimeId==='codex'?'':'&runtimeId='+runtimeId), undefined, signal),
     pickDirectory: (path?: string, signal?: AbortSignal) => client.request<{ path: string | null }>('/directories/pick', { path }, signal),

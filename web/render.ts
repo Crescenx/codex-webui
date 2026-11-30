@@ -17,8 +17,12 @@ export async function renderInto(el: HTMLElement, rendered: Rendered, preserved 
     if(old?.html===html)continue;
     const template = el.ownerDocument.createElement('template'); template.innerHTML = html;
   // Browsers reuse mounted images with the same URL even with no-store; files can be overwritten.
-  for (const img of template.content.querySelectorAll<HTMLImageElement>('img[src^="/api/files/image?"],img[src^="/api/hosts/"][src*="/files/image?"]')) {
-    const target=new URL(img.getAttribute('src')!, 'http://localhost').searchParams.get('target');
+  for (const img of template.content.querySelectorAll<HTMLImageElement>('img[src*="/api/files/image?"],img[src^="/api/hosts/"][src*="/files/image?"]')) {
+    const src = img.getAttribute('src')!;
+    let url: URL;
+    try { url = new URL(src, 'http://localhost'); } catch { continue; }
+    if (!url.pathname.endsWith('/files/image')) continue;
+    const target = url.searchParams.get('target');
     img.setAttribute('src', target && materialImage(target) || img.getAttribute('src') + '&v=' + crypto.randomUUID());
   }
   for (const slot of template.content.querySelectorAll<HTMLElement>('[data-mermaid]')) {

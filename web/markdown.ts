@@ -38,6 +38,7 @@ const sanitizer = unified().use(rehypeSanitize, {
       ...defaultSchema.attributes,
       '*': [...(defaultSchema.attributes?.['*'] || []), 'dataAtom','dataCopyIgnore','dataMermaid'],
       a: [...(defaultSchema.attributes?.a || []), 'target', 'rel','dataFile','dataExternal','tabIndex','role'],
+      img: [...(defaultSchema.attributes?.img || []), 'crossOrigin'],
       small:['className','dataCopyIgnore'],
       code: [...(defaultSchema.attributes?.code || []).filter(a=>(Array.isArray(a)?a[0]:a)!=='className'), ['className', /^language-./, 'math-inline', 'math-display']],
     },
@@ -81,6 +82,7 @@ export function renderMarkdown(source: string, threadId?: string, cache = new Ma
           try { target = decodeURIComponent(String(node.properties.src || '')); } catch { /* incomplete URL */ }
           if (threadId && target && !/^[a-z][a-z\d+.-]*:/i.test(target) && !target.startsWith('//')) {
             node.properties.src = (context.apiBase || '/api') + '/files/image?' + new URLSearchParams({ threadId, target });
+            if (/^https?:\/\//i.test(context.apiBase || '')) node.properties.crossOrigin = 'anonymous';
             node.properties.title = target;
           } else {
             node.tagName = 'span'; node.children = [{ type:'text', value: `[图片：${node.properties.alt || 'image'}]` }];

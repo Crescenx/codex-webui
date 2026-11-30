@@ -16,6 +16,14 @@ import { matchingSkills, skillTrigger } from '../skills.ts';
 const emit = defineEmits<{ skills: [query?: string] }>();
 const props = defineProps<{ mobile?: boolean }>();
 const store = useViewer(), { current, draft, active, approvals, canSend } = store;
+async function downloadAttachment(attachmentId: string) {
+  try {
+    const ticket = await store.downloadTicket({ attachmentId });
+    const link = viewerDocument().createElement('a');
+    link.href = ticket.url; link.download = '';
+    viewerDocument().body.append(link); link.click(); link.remove();
+  } catch (error) { store.report(error); }
+}
 const files = ref<HTMLInputElement>(), form = ref<HTMLFormElement>(), dragging = ref(false);
 const goalPanel = ref<InstanceType<typeof GoalPanel>>();
 const referenceDialog = ref<InstanceType<typeof ReferenceDialog>>();
@@ -126,11 +134,14 @@ function keydown(event: KeyboardEvent) {
         <span class="subtle">{{ current?.turns?.some(t => t.id === q.turnId && t.status === 'inProgress') ? '已排队，等待模型接收' : '接收尚未确认，内容保留在此' }}</span>
         <pre>{{ q.text }}</pre><span v-for="s in q.skills" :key="s.path">${{ s.name }} </span>
         <ReferenceCard v-for="r in q.references || []" :key="r.id" :reference="r" />
-        <a v-for="a in q.attachments" :key="a.id" :href="store.apiUrl('/attachments/' + a.id)" target="_blank" rel="noopener">{{ a.name }} </a>
+        <template v-for="a in q.attachments" :key="a.id">
+          <button v-if="store.crossOrigin" type="button" class="quiet" @click="downloadAttachment(a.id)">{{ a.name }}</button>
+          <a v-else :href="store.apiUrl('/attachments/' + a.id)" target="_blank" rel="noopener">{{ a.name }} </a>
+        </template>
         <button v-if="!current?.turns?.some(t => t.id === q.turnId && t.status === 'inProgress')" type="button" class="quiet" title="只移除此提示，不会撤回或重新发送消息" @click="store.dismissQueued(q.id)">清除此提示</button>
       </div>
     </details>
-    <div id="attachments"><span v-if="draft?.attachments.length || draft?.uploads.length" class="subtle">附件发送到：{{ store.hostName || '当前会话所在电脑' }}</span><span v-for="a in draft?.attachments || []" :key="a.id" class="attachment"><img v-if="a.mime.startsWith('image/')" :src="store.apiUrl('/attachments/' + a.id)" :alt="a.name">{{ a.name }}<button type="button" class="quiet" :aria-label="'移除附件 ' + a.name" @click="store.removeAttachment(a.id)">×</button></span><span v-for="upload in draft?.uploads || []" :key="upload.id" class="attachment" :data-upload-id="upload.id"><span>{{ upload.file.name }} <small role="status">{{ { pending: '等待上传', uploading: '正在上传', failed: '上传失败', unknown: '上传结果未知' }[upload.status] }}</small><small v-if="upload.error" role="alert"> · {{ upload.error }}</small></span><button v-if="upload.status === 'failed' || upload.status === 'unknown'" type="button" class="quiet" :aria-label="'重新上传 ' + upload.file.name" @click="store.retryUpload(upload.id)">重新上传</button><button type="button" class="quiet" :disabled="upload.status === 'uploading'" :aria-label="'移除待上传附件 ' + upload.file.name" @click="store.removeUpload(upload.id)">×</button></span></div>
+    <div id="attachments"><span v-if="draft?.attachments.length || draft?.uploads.length" class="subtle">附件发送到：{{ store.hostName || '当前会话所在电脑' }}</span><span v-for="a in draft?.attachments || []" :key="a.id" class="attachment"><img v-if="a.mime.startsWith('image/')" :crossorigin="store.crossOrigin ? 'anonymous' : undefined" :src="store.apiUrl('/attachments/' + a.id)" :alt="a.name">{{ a.name }}<button type="button" class="quiet" :aria-label="'移除附件 ' + a.name" @click="store.removeAttachment(a.id)">×</button></span><span v-for="upload in draft?.uploads || []" :key="upload.id" class="attachment" :data-upload-id="upload.id"><span>{{ upload.file.name }} <small role="status">{{ { pending: '等待上传', uploading: '正在上传', failed: '上传失败', unknown: '上传结果未知' }[upload.status] }}</small><small v-if="upload.error" role="alert"> · {{ upload.error }}</small></span><button v-if="upload.status === 'failed' || upload.status === 'unknown'" type="button" class="quiet" :aria-label="'重新上传 ' + upload.file.name" @click="store.retryUpload(upload.id)">重新上传</button><button type="button" class="quiet" :disabled="upload.status === 'uploading'" :aria-label="'移除待上传附件 ' + upload.file.name" @click="store.removeUpload(upload.id)">×</button></span></div>
     <div class="draft-references"><ReferenceCard v-for="r in draft?.references || []" :key="r.id" :reference="r" removable @remove="store.removeReference(r.id)" /></div>
     <details v-if="grantedSessions.length" class="session-grants"><summary>已授权 Session · {{ grantedSessions.length }}</summary><div v-for="r in grantedSessions" :key="r.id"><span>{{ r.title }} · 持续只读 </span><button type="button" class="quiet" @click="store.revokeReference(r.id).catch(store.report)">撤销后续读取</button></div><p class="subtle">撤销不会删除 AI 已经读取的内容。</p></details>
     <div class="prompt-area"><div v-if="suggestionsOpen" id="skill-suggestions" class="skill-suggestions"><div id="skill-candidates" role="listbox" aria-label="匹配的技能"><div v-for="(s, i) in candidates" :id="'skill-candidate-' + i" :key="s.path" role="option" :aria-selected="candidate === i" :class="{ highlighted: candidate === i }" @pointerdown.prevent="chooseSkill(s)"><strong>{{ s.name }} <small v-if="draft?.skills.some(v => v.path === s.path)">已选</small></strong><span>{{ s.description }}</span><small v-if="candidates.filter(other => other.name === s.name).length > 1">{{ s.path }}</small></div></div><button type="button" class="quiet" @pointerdown.prevent @click="suggest = false; emit('skills', trigger?.query)">在技能窗口中搜索全部匹配 →</button></div>

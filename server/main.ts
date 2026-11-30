@@ -26,6 +26,8 @@ import { listHubModes, readHubModeInstructions } from './modes.ts';
 import type { Obj, Notice, Thread, Turn, PendingRequest, Model, ModeOption, Skill, Settings } from '../shared/protocol.ts';
 import { HttpError, secret, equal, inside, directory, bytes, Uploads } from './security.ts';
 import { loadPublicOrigin, normalizePublicOrigin } from './public-origin.ts';
+import { DownloadTickets, loadRemoteAccess } from './remote-access.ts';
+import type { DownloadTicketPayload, RemoteAccessConfig } from './remote-access.ts';
 import { projectRoot, localFile, previewFile, imageFile, openDefault, directoryPath, pickDirectory } from './files.ts';
 import { approvalChoices } from '../shared/approvals.ts';
 import { contextKey, contextModels, contextReason, readContextChoice, saveContextChoice } from './context.ts';
@@ -98,8 +100,12 @@ async function restartDirectory(runtimeDir: string) {
   return canonical;
 }
 
-export async function serve(options: { roots: string[]; dataDir: string; runtimeDir: string; port: number; publicOrigin?: string; adapter?: AppServer; antigravity?: AppServer | false; peerModule?: string; codexHome?:string; staticDir?: string; opener?:typeof openDefault; picker?: typeof pickDirectory; restart?: (state: string) => Promise<void>; hostTransport?: HostTransport; fileTransferLauncher?: TransferLauncher }) {
+export async function serve(options: { roots: string[]; dataDir: string; runtimeDir: string; port: number; publicOrigin?: string; remoteAccess?: RemoteAccessConfig; adapter?: AppServer; antigravity?: AppServer | false; peerModule?: string; codexHome?:string; staticDir?: string; opener?:typeof openDefault; picker?: typeof pickDirectory; restart?: (state: string) => Promise<void>; hostTransport?: HostTransport; fileTransferLauncher?: TransferLauncher }) {
   const publicOrigin = options.publicOrigin === undefined ? undefined : normalizePublicOrigin(options.publicOrigin);
+  const remoteAccess = await loadRemoteAccess(options.dataDir, options.remoteAccess);
+  const allowedOrigins = new Set(remoteAccess.allowedOrigins);
+  const allowedTailscaleUsers = new Set(remoteAccess.allowedTailscaleUsers);
+  const downloadTickets = new DownloadTickets();
   const restored = await restoreRestartState(options.runtimeDir, options.port);
   const roots = await Promise.all(options.roots.map(p => realpath(p)));
   const peerWorktreesRoot = path.join(options.dataDir, 'peer-worktrees');
@@ -109,6 +115,10 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   await mkdir(options.dataDir, { recursive: true, mode: 0o700 });
   const hostConfig = await loadHosts(options.dataDir);
   const hosts = new Hosts(hostConfig, options.hostTransport);
+  Object.assign(hosts.self, {
+    ...(publicOrigin ? { origin: publicOrigin } : {}),
+    capabilities: { directAuth: allowedTailscaleUsers.size > 0 && Boolean(publicOrigin), downloadTickets: true },
+  });
   const transfers = new FileTransfers({ dataDir: options.dataDir, sourceHostId: hostConfig.id, peers: hostConfig.peers, launch: options.fileTransferLauncher });
   const staticDir = options.staticDir || fileURLToPath(new URL('../dist', import.meta.url));
   const uploads = new Uploads(path.join(options.dataDir, 'attachments'));
@@ -953,24 +963,52 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     references: { token: referenceToken, tools: referenceTools, call: referenceTool, launch: referencesLaunch },
   };
 
+  async function authorizedProjectFile(threadId: string, target: string) {
+    const thread = await readThread(threadId);
+    const file = await localFile(target, thread.cwd, roots);
+    if (inside(privateRuntime, file.path)) throw new HttpError(403, '不打开 Viewer 私有运行文件');
+    return file;
+  }
+
   async function handler(req: IncomingMessage, res: ServerResponse) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; frame-src 'none'");
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     const requestOrigin = req.headers.host === new URL(origin).host ? origin : publicOrigin && req.headers.host === new URL(publicOrigin).host ? publicOrigin : undefined;
     if (!requestOrigin) throw new HttpError(403, 'Host 不匹配');
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const crossOriginAllowed = !!reqOrigin && reqOrigin !== requestOrigin && allowedOrigins.has(reqOrigin);
+    if (reqOrigin !== undefined && reqOrigin !== requestOrigin && !crossOriginAllowed) throw new HttpError(403, 'Origin 不匹配');
+    if (crossOriginAllowed) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    }
+    const url = new URL(req.url || '/', requestOrigin); let p = url.pathname;
+    const staticRequest = req.method === 'GET' && (p === '/' || p === '/manifest.webmanifest' || /^\/assets\/[\w.-]+$/.test(p));
+    const remoteSources = staticRequest && (allowedOrigins.size > 0 || publicOrigin) ? ' https: http://127.0.0.1:* http://localhost:*' : '';
+    res.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:${remoteSources}; font-src 'self'; connect-src 'self'${remoteSources}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; frame-src 'none'`);
+    if (req.method === 'OPTIONS' && p.startsWith('/api/')) {
+      if (!crossOriginAllowed && reqOrigin !== requestOrigin) throw new HttpError(403, '需要同源请求');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Viewer-Client, Last-Event-ID');
+      res.setHeader('Access-Control-Max-Age', '600');
+      res.writeHead(204); res.end(); return;
+    }
     const cookieSuffix = requestOrigin === publicOrigin ? '; Secure' : '';
     const bearer = req.url?.startsWith('/api/') && req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : '';
     const peerAuth = !!bearer && equal(bearer, peerToken);
     const pluginVault = bearer && !peerAuth ? vaults.authenticate(bearer) : undefined;
     if (bearer && !peerAuth && !pluginVault) throw new HttpError(401,'连接凭据失效，请重新配对');
-    if (req.headers.origin && req.headers.origin !== requestOrigin) throw new HttpError(403, 'Origin 不匹配');
-    const url = new URL(req.url || '/', requestOrigin); let p = url.pathname;
+    const tailscaleUser = req.headers['tailscale-user-login'];
+    const tailscaleAuth = !peerAuth && !pluginVault && publicOrigin !== undefined && requestOrigin === publicOrigin &&
+      allowedTailscaleUsers.size > 0 && typeof tailscaleUser === 'string' && allowedTailscaleUsers.has(tailscaleUser);
     if (requestOrigin !== origin && p.startsWith('/internal/')) throw new HttpError(403, '此接口仅供本机工具调用');
-    if (peerAuth && (p === '/api/vault' || p.startsWith('/api/vault/'))) throw new HttpError(403, '节点凭据不能管理插件配对');
+    if ((peerAuth || tailscaleAuth || crossOriginAllowed) && (p === '/api/vault' || p.startsWith('/api/vault/'))) throw new HttpError(403, '远端或节点凭据不能管理插件配对');
     const mcp = /^\/internal\/mcp\/(codex|antigravity)\/(context|watchdogs|references)$/.exec(p);
     if (mcp) {
       const runtime = mcp[1] as RuntimeId, service = mcp[2] as keyof typeof mcpServices;
@@ -982,14 +1020,17 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       authorizeMcp(req, spec.token);
       return json(res, await spec.call(await body(req)));
     }
-    if (!pluginVault && !['GET','HEAD'].includes(req.method || '') && req.headers.origin !== requestOrigin && p!=='/api/vault/pair') throw new HttpError(403, '需要同源请求');
+    if (!['GET','HEAD'].includes(req.method || '')) {
+      if (crossOriginAllowed && req.headers['x-viewer-client'] !== '1') throw new HttpError(403, '跨源写操作缺少客户端标识');
+      if (!pluginVault && !crossOriginAllowed && reqOrigin !== requestOrigin && p !== '/api/vault/pair') throw new HttpError(403, '需要同源请求');
+    }
     if(p==='/api/vault/pair' && req.method==='POST') {
       const b=await body(req); if(!equal(string(b.launchToken),token))throw new HttpError(401,'Viewer 启动链接已失效');
       const result=await vaults.pair(string(b.name),string(b.windowsRoot));if(!roots.includes(result.binding.root))roots.push(result.binding.root);
       return json(res,result);
     }
     if (p === '/healthz' && req.method === 'GET') return json(res, { ok: true });
-    if (p === '/' && req.method === 'GET' && url.searchParams.has('token')) {
+    if (p === '/' && req.method === 'GET' && url.searchParams.has('token') && !tailscaleAuth) {
       if (!equal(url.searchParams.get('token') || '', token)) throw new HttpError(401, '启动链接已失效');
       const previous = browserSession(req);
       const now = Date.now();
@@ -1000,9 +1041,20 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       const ui = url.searchParams.get('ui');
       res.writeHead(303, { Location: ui === 'mobile' || ui === 'desktop' ? '/?ui=' + ui : '/', 'Set-Cookie': `${cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${cookieSuffix}` }); res.end(); return;
     }
-    const session = peerAuth ? '' : browserSession(req);
+    const attachment = /^\/api\/attachments\/([^/]+)$/.exec(p);
+    let ticketPayload: DownloadTicketPayload | undefined;
+    if (req.method === 'GET' && url.searchParams.has('ticket') && (p === '/api/files/download' || attachment)) {
+      ticketPayload = downloadTickets.consume(url.searchParams.get('ticket') || '');
+      if (!ticketPayload) throw new HttpError(401, '下载链接已失效，请重新发起下载');
+      let matches = ticketPayload.kind === 'file' && p === '/api/files/download';
+      if (ticketPayload.kind === 'attachment' && attachment) {
+        try { matches = ticketPayload.attachmentId === decodeURIComponent(attachment[1]); } catch { /* invalid path encoding */ }
+      }
+      if (!matches) throw new HttpError(403, '下载链接与目标不匹配');
+    }
+    const session = peerAuth || tailscaleAuth || ticketPayload ? '' : browserSession(req);
     const publicAsset = req.method === 'GET' && (p === '/manifest.webmanifest' || /^\/assets\/pwa-(?:192|512)\.png$/.test(p));
-    if (!publicAsset && !peerAuth && !pluginVault && (!session || (sessions.get(session) || 0) <= Date.now())) {
+    if (!publicAsset && !peerAuth && !pluginVault && !tailscaleAuth && !ticketPayload && (!session || (sessions.get(session) || 0) <= Date.now())) {
       if (p === '/') { res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' }); res.end('<h1>Codex Viewer</h1><p>请使用 WSL 启动时显示的链接打开。</p>'); return; }
       throw new HttpError(401, 'Viewer 登录已过期，请重新打开启动链接');
     }
@@ -1016,7 +1068,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       }
       res.setHeader('Set-Cookie', `${cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400${cookieSuffix}`);
     }
-    const remote = hostRoute(req.url || '');
+    const remote = ticketPayload ? undefined : hostRoute(req.url || '');
     if (remote || p === '/api/hosts' || p === '/api/host') {
       if (pluginVault || peerAuth && p !== '/api/host') throw new HttpError(403, '此凭据不能访问其他机器');
       if (remote) return hosts.proxy(req, res, remote);
@@ -1257,7 +1309,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       else writeEvent(res,resyncFrame());
       clients.add(res);
       const heartbeat = setInterval(() => {
-        if (!peerAuth && (pluginVault ? !vaults.authenticate(bearer) : (!session || (sessions.get(session) || 0) < Date.now()))) res.end();
+        if (!peerAuth && !tailscaleAuth && (pluginVault ? !vaults.authenticate(bearer) : (!session || (sessions.get(session) || 0) < Date.now()))) res.end();
         else writeEvent(res, ': heartbeat\n\n');
       }, 15_000);
       res.on('close', () => { clearInterval(heartbeat); clients.delete(res); }); return;
@@ -1337,7 +1389,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       publish('skills/changed');return json(res,r);
     }
     if (p === '/api/files/open-mounted' && req.method === 'POST') {
-      if (peerAuth || pluginVault) throw new HttpError(403, '请从当前浏览器打开本机文件应用');
+      if (peerAuth || pluginVault || (reqOrigin !== requestOrigin && !crossOriginAllowed)) throw new HttpError(403, '请从当前浏览器打开本机文件应用');
       const b = await body(req);
       return json(res, await openMountedFile(options.dataDir, { hostId: string(b.hostId), path: string(b.path), reveal: b.reveal === true, resolveOnly: b.resolveOnly === true }, { privateRuntime }));
     }
@@ -1352,11 +1404,24 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     }
     const transferStatus = /^\/api\/files\/transfers\/([^/]+)$/.exec(p);
     if (transferStatus && req.method === 'GET') return json(res, await transfers.status(transferStatus[1]));
+    if (p === '/api/files/download-ticket' && req.method === 'POST') {
+      const b = await body(req);
+      if (typeof b.threadId === 'string' && typeof b.target === 'string') {
+        const file = await authorizedProjectFile(b.threadId, b.target);
+        if (!(await stat(file.path)).isFile()) throw new HttpError(400, '仅支持下载普通文件');
+        const issued = downloadTickets.issue({ kind: 'file', threadId: b.threadId, target: b.target });
+        return json(res, { ...issued, url: '/api/files/download?ticket=' + encodeURIComponent(issued.ticket) });
+      }
+      if (typeof b.attachmentId === 'string') {
+        await uploads.get(b.attachmentId);
+        const issued = downloadTickets.issue({ kind: 'attachment', attachmentId: b.attachmentId });
+        return json(res, { ...issued, url: '/api/attachments/' + encodeURIComponent(b.attachmentId) + '?ticket=' + encodeURIComponent(issued.ticket) });
+      }
+      throw new HttpError(400, '无效下载目标');
+    }
     if((['/api/files/preview','/api/files/image','/api/files/download'].includes(p) && req.method==='GET')||(['/api/files/open','/api/files/reveal'].includes(p) && req.method==='POST')) {
-      const b=req.method==='POST'?await body(req):{threadId:url.searchParams.get('threadId'),target:url.searchParams.get('target')};
-      const t=await readThread(string(b.threadId));
-      const file=await localFile(string(b.target),t.cwd,roots);
-      if (inside(privateRuntime, file.path)) throw new HttpError(403, '不打开 Viewer 私有运行文件');
+      const b=ticketPayload?.kind==='file'?ticketPayload:req.method==='POST'?await body(req):{threadId:url.searchParams.get('threadId'),target:url.searchParams.get('target')};
+      const file=await authorizedProjectFile(string(b.threadId),string(b.target));
       if(p==='/api/files/download') {
         const handle=await open(file.path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK).catch(error=>{if(error.code==='ENOENT')throw new HttpError(404,'文件不存在');throw error;});
         try {
@@ -1787,9 +1852,8 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     if (p === '/api/attachments' && req.method === 'POST') {
       const a = await uploads.save(req, url.searchParams.get('name') || 'attachment'); return json(res, { ...a, path: undefined });
     }
-    const attachment = /^\/api\/attachments\/([^/]+)$/.exec(p);
     if (attachment && req.method === 'GET') {
-      const a = await uploads.get(attachment[1]);
+      const a = await uploads.get(ticketPayload?.kind === 'attachment' ? ticketPayload.attachmentId : attachment[1]);
       const file = await open(a.path, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
         const info = await file.stat();
@@ -1800,7 +1864,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       } finally { await file.close(); }
       return;
     }
-    if (req.method === 'GET' && (p === '/' || p === '/manifest.webmanifest' || /^\/assets\/[\w.-]+$/.test(p))) {
+    if (staticRequest) {
       const file = path.join(staticDir, p === '/' ? 'index.html' : p.slice(1));
       const actual = await realpath(file).catch(() => { throw new HttpError(404, '请先运行 npm run build'); });
       if (!inside(await realpath(staticDir), actual) || actual !== file) throw new HttpError(403, '无效资源');
@@ -1852,6 +1916,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   return { server, adapter, hybrid, origin, launchUrl, publicLaunchUrl, async stop() {
     if (stopped) return;
     stopped = true; clearInterval(hybridTimer); clearTimeout(reconnect); clearInterval(cleanupTimer); clearInterval(watchdogTimer);
+    downloadTickets.clear();
     const exited = Promise.all([adapter.child,google?.child].map(child=>child && child.exitCode === null ? new Promise<void>(resolve => {
       const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
       child.once('close', () => { clearTimeout(timer); resolve(); });

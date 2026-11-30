@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, provide, ref } from 'vue';
+import { computed, nextTick, provide, ref, watch } from 'vue';
 import type { FleetNavigation } from './fleet.ts';
 import { fleetKey } from './fleet.ts';
 import type { FileActions } from './file-actions.ts';
@@ -23,6 +23,9 @@ const { current, draft, approvals } = store;
 const folder = ref<InstanceType<typeof FolderDialog>>(), name = ref<InstanceType<typeof NameDialog>>(), skills = ref<InstanceType<typeof SkillsDialog>>();
 const conversation = ref<InstanceType<typeof Conversation>>(), composer = ref<InstanceType<typeof Composer>>();
 const actions = ref<HTMLDialogElement>(), machines = ref<HTMLDialogElement>(), newHost = ref(props.node.info.id);
+watch(() => props.fleet.nodes.map(node => node.info.id), ids => {
+  if (!ids.includes(newHost.value)) newHost.value = props.fleet.activeId.value;
+});
 const error = computed(() => {
   const detail = current.value?.turns?.at(-1)?.error;
   const message = detail && typeof detail === 'object' && 'message' in detail ? String(detail.message) : detail ? String(detail) : '';
@@ -30,7 +33,7 @@ const error = computed(() => {
 });
 const status = computed(() => props.syncing || store.state.hydrating ? '正在同步…' : store.state.connection !== '已连接' ? store.state.connection : current.value ? store.status(current.value)[1] : '正在读取…');
 async function newTask() {
-  if (props.fleet.nodes.length === 1) folder.value?.show();
+  if (props.fleet.nodes.length === 1) await props.fleet.newTask(props.node.info.id);
   else machines.value?.showModal();
 }
 async function chooseMachine() {
