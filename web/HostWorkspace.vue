@@ -72,12 +72,21 @@ function resizeKey(event: KeyboardEvent) {
 }
 onMounted(() => viewerWindow().addEventListener('resize', windowResized));
 onBeforeUnmount(() => viewerWindow().removeEventListener('resize', windowResized));
-defineExpose({ showNew: (path?: string) => folder.value?.show(path, !!path), showName: (id: string) => name.value?.show(id) });
+let creatingProject = false;
+async function newTask(path?: string) {
+  if (!path) return folder.value?.show();
+  if (creatingProject) return;
+  creatingProject = true;
+  try { await store.createThread(path); }
+  catch (e) { store.report(e); }
+  finally { creatingProject = false; }
+}
+defineExpose({ showNew: newTask, showName: (id: string) => name.value?.show(id) });
 </script>
 <template>
   <a class="skip-link" href="#conversation" @click.prevent="viewerDocument().getElementById('conversation')?.focus()">跳到对话正文</a>
   <div class="viewer-layout" :class="{ 'sidebar-collapsed': !sidebarVisible, resizing, 'panel-open': !!auxiliary && !overlay }" :style="{ '--sidebar-width': sidebarWidth + 'px' }">
-  <Sidebar v-show="sidebarVisible" :inert="!!auxiliary && overlay" @new="folder?.show($event, !!$event)" @collapse="toggleSidebar" @find="conversation?.openSearch()" @rename="name?.show($event)">
+  <Sidebar v-show="sidebarVisible" :inert="!!auxiliary && overlay" @new="newTask" @collapse="toggleSidebar" @find="conversation?.openSearch()" @rename="name?.show($event)">
     <div id="sidebar-resize" role="separator" tabindex="0" aria-label="调整侧栏宽度" aria-orientation="vertical" aria-controls="sidebar" :aria-valuenow="sidebarWidth" :aria-valuemin="240" :aria-valuemax="480" title="拖动调整宽度，双击恢复默认" @pointerdown="startResize" @pointermove="resize" @pointerup="($event.currentTarget as HTMLElement).releasePointerCapture($event.pointerId)" @lostpointercapture="resizing = false" @keydown="resizeKey" @dblclick="setWidth(280)"></div>
   </Sidebar>
   <aside v-if="!sidebarVisible" class="context-rail session-rail rail-collapsed" aria-label="会话栏" :inert="!!auxiliary && overlay">

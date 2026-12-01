@@ -24,7 +24,7 @@ test('quota reset requires confirmation and preserves one attempt through a lost
   try {
     await page.setViewportSize({ width: 1920, height: 1080 });
     await page.goto(app.launchUrl);
-    await page.locator('#welcome-new').click(); await page.getByRole('button', { name: '▱ ' + dir, exact: true }).click(); await page.locator('#folder-select').click();
+    await page.locator('#welcome-new').click(); await page.locator('.folder[data-path="' + dir + '"]').last().click(); await page.locator('#folder-select').click();
     await expect(page.locator('#send')).toBeEnabled(); await page.locator('#prompt').fill('keep draft');
     const other = await context.newPage(); await other.goto(page.url());
     await expect(other.locator('.usage-bar')).toContainText('Resets 2');
@@ -92,7 +92,7 @@ test('unobtrusive usage restores context, streams account quota and fits widescr
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: 'test-results/usage-widescreen.png' });
     await page.locator('.project-new').click();
-    await page.locator('#folder-select').click();
+    await expect(page.locator('#folder-dialog')).toBeHidden();
     await expect(bar).toContainText('Context left —');
     await expect(bar).toContainText('Resets 2');
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }

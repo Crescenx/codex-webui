@@ -1171,7 +1171,10 @@ dialog {
   box-shadow: var(--shadow-lg);
 }
 
+dialog:modal { overscroll-behavior: contain; }
 dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
   background: rgba(0, 0, 0, 0.65);
   backdrop-filter: blur(4px);
 }
@@ -1256,12 +1259,12 @@ dialog h2 {
 #folder-error { color: var(--status-failed); overflow-wrap: anywhere; }
 #folder-dialog .dialog-actions { align-items: center; flex-wrap: wrap; }
 #folder-dialog .dialog-actions .subtle { font-size: 12px; }
-.new-thread-settings { border: 1px solid var(--border-subtle); border-radius: 10px; padding: 12px; min-width: 0; }
-.new-thread-settings legend { font-size: 12px; color: var(--text-secondary); }
-.new-thread-settings select { width: 100%; margin: 6px 0 12px; }
-.context-choice { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.context-choice input { width: auto; margin: 0; }
-#new-context-help { font-size: 12px; margin: 8px 0 0; overflow-wrap: anywhere; }
+.viewer-mobile .new-thread-settings { border: 1px solid var(--border-subtle); border-radius: 10px; padding: 12px; min-width: 0; }
+.viewer-mobile .new-thread-settings legend { font-size: 12px; color: var(--text-secondary); }
+.viewer-mobile .new-thread-settings select { width: 100%; margin: 6px 0 12px; }
+.viewer-mobile .context-choice { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.viewer-mobile .context-choice input { width: auto; margin: 0; }
+.viewer-mobile #new-context-help { font-size: 12px; margin: 8px 0 0; overflow-wrap: anywhere; }
 
 /* Skills Dialog */
 .skill-row {
@@ -1652,3 +1655,33 @@ dialog.workspace-dialog[open], #skills-dialog[open] { display: flex; flex-direct
 .node-config summary { cursor: pointer; }
 .node-config textarea { box-sizing: border-box; width: 100%; margin-top: 8px; resize: vertical; }
 .node-error { color: var(--status-failed); }
+
+#folder-dialog.desktop-folder-dialog { width: min(580px, 92vw); max-height: min(620px, 84dvh); }
+.desktop-folder-dialog .dialog-header { gap: 10px; }
+.desktop-folder-dialog .host-badge { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent-primary); font-size: 12px; }
+.folder-env-tabs { margin-left: auto; display: flex; flex: none; padding: 3px; border: 1px solid var(--border-medium); border-radius: 20px; }
+.folder-env-tabs button { border: 0; border-radius: 16px; background: transparent; padding: 3px 10px; color: var(--text-secondary); font-size: 12px; }
+.folder-env-tabs button[aria-selected="true"] { background: var(--bg-active); color: var(--accent-primary); }
+.desktop-folder-dialog .dialog-body { display: flex; flex-direction: column; overflow: hidden; padding: 16px 20px; background: var(--bg-surface); }
+.folder-pathbar { display: flex; align-items: center; flex: none; gap: 4px; padding: 3px; border: 1px solid var(--border-medium); border-radius: 8px; background: var(--bg-sidebar); }
+.folder-pathbar:focus-within { border-color: var(--border-strong); }
+.folder-pathbar input { flex: 1; width: 0; min-width: 0; background: transparent; border: 0; box-shadow: none; font: 13px var(--font-mono); padding: 8px; }
+.folder-pathbar input:focus { outline: none; box-shadow: none; }
+.folder-pathbar button, .folder-breadcrumbs button { padding: 4px 8px; font-size: 12px; }
+.folder-native-btn { border-left: 1px solid var(--border-subtle); }
+.folder-breadcrumbs { display: flex; flex: none; align-items: center; white-space: nowrap; gap: 2px; margin-top: 8px; overflow-x: auto; color: var(--text-tertiary); font: 12px var(--font-mono); }
+.folder-breadcrumbs button { color: inherit; font: inherit; }
+.folder-breadcrumbs button:hover, .folder-breadcrumbs [aria-current] { color: var(--text-primary); }
+.desktop-folder-dialog #folders { min-height: 0; max-height: none; margin: 12px 0 0; overscroll-behavior: contain; }
+.desktop-folder-dialog #folders h3 { margin: 12px 8px 4px; color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.desktop-folder-dialog #folders h3:first-child { margin-top: 2px; }
+.folder-entry { display: flex; align-items: center; gap: 10px; min-height: 36px; margin: 1px 0; padding: 6px 9px; }
+.folder-entry.highlighted { background: var(--bg-active); border-color: var(--border-strong); }
+.folder-entry svg { flex: none; color: var(--accent-primary); }
+.folder-name, .folder-entry-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-entry-path, .folder-entry-hint, .folder-entry kbd { margin-left: auto; color: var(--text-tertiary); font: 11px var(--font-mono); }
+.folder-entry-path { max-width: 58%; }
+.folder-entry-hint { white-space: nowrap; }
+.folder-entry-hint + kbd { margin-left: 0; }
+.folder-entry kbd { padding: 1px 4px; border: 1px solid var(--border-strong); border-radius: 4px; }
+.folder-empty { margin: 16px 8px; font-size: 13px; }

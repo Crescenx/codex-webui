@@ -10,7 +10,7 @@ import MobileSessions from './components/MobileSessions.vue';
 import Conversation from './components/Conversation.vue';
 import Composer from './components/Composer.vue';
 import ApprovalCard from './components/ApprovalCard.vue';
-import FolderDialog from './components/FolderDialog.vue';
+import MobileFolderDialog from './components/MobileFolderDialog.vue';
 import NameDialog from './components/NameDialog.vue';
 import SkillsDialog from './components/SkillsDialog.vue';
 import { viewerWindow } from './environment.ts';
@@ -20,7 +20,7 @@ const emit = defineEmits<{ select: [hostId: string, threadId: string]; browse: [
 const store = props.node.store;
 provide(viewerKey, store); provide(fleetKey, props.fleet); provide(fileActionsKey, props.files); provide(transcriptMemoryKey, props.node.memory);
 const { current, draft, approvals } = store;
-const folder = ref<InstanceType<typeof FolderDialog>>(), name = ref<InstanceType<typeof NameDialog>>(), skills = ref<InstanceType<typeof SkillsDialog>>();
+const folder = ref<InstanceType<typeof MobileFolderDialog>>(), name = ref<InstanceType<typeof NameDialog>>(), skills = ref<InstanceType<typeof SkillsDialog>>();
 const conversation = ref<InstanceType<typeof Conversation>>(), composer = ref<InstanceType<typeof Composer>>();
 const actions = ref<HTMLDialogElement>(), machines = ref<HTMLDialogElement>(), newHost = ref(props.node.info.id);
 watch(() => props.fleet.nodes.map(node => node.info.id), ids => {
@@ -71,7 +71,7 @@ defineExpose({ showNew: (path?: string) => folder.value?.show(path, !!path), sho
         <Composer ref="composer" mobile @skills="skills?.show($event)" />
       </section>
     </main>
-    <FolderDialog ref="folder" mobile @created="emit('conversation')" /><NameDialog ref="name" /><SkillsDialog ref="skills" />
+    <MobileFolderDialog ref="folder" @created="emit('conversation')" /><NameDialog ref="name" /><SkillsDialog ref="skills" />
     <dialog id="mobile-actions" ref="actions" class="workspace-dialog mobile-action-sheet" aria-labelledby="mobile-actions-title"><header class="dialog-header"><h2 id="mobile-actions-title">对话操作</h2><button class="quiet" aria-label="关闭对话操作" @click="actions?.close()">关闭</button></header><div class="dialog-body"><p class="mobile-project-path">{{ current?.cwd }}</p><button class="quiet" @click="action('find')">查找对话</button><button class="quiet" @click="action('rename')">重命名</button><button class="quiet" @click="store.resync(); actions?.close()">重新同步</button></div></dialog>
     <dialog id="mobile-new-host" ref="machines" class="workspace-dialog mobile-action-sheet" aria-labelledby="mobile-new-host-title"><header class="dialog-header"><h2 id="mobile-new-host-title">在哪里开始？</h2><button class="quiet" aria-label="关闭电脑选择" @click="machines?.close()">关闭</button></header><div class="dialog-body"><label for="mobile-task-host">执行电脑</label><select id="mobile-task-host" v-model="newHost" aria-label="新任务执行电脑"><option v-for="host in fleet.nodes" :key="host.info.id" :value="host.info.id">{{ host.info.name }} · {{ host.store.state.connection }}</option></select></div><div class="dialog-actions"><button class="primary" @click="chooseMachine">选择项目</button></div></dialog>
     <div id="toast" role="status" :hidden="!store.state.toast">{{ store.state.toast }}</div>

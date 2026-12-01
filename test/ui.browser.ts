@@ -118,7 +118,7 @@ test('reasoning summaries group while streaming and expand after completion, rel
   try {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await page.setViewportSize({ width: 1920, height: 1080 }); await page.goto(app.launchUrl);
-    await page.locator('#welcome-new').click(); await page.getByRole('button', { name: '▱ ' + dir, exact: true }).click(); await page.locator('#folder-select').click();
+    await page.locator('#welcome-new').click(); await page.locator('.folder[data-path="' + dir + '"]').last().click(); await page.locator('#folder-select').click();
     await expect(page.locator('#send')).toBeEnabled(); await page.locator('#prompt').fill('reasoning-stream'); await page.locator('#send').click();
     const reasoning = page.locator('.activity[data-kind="reasoning"]');
     await expect(reasoning.locator('.activity-title')).toHaveText('思考中');
@@ -176,7 +176,7 @@ test('render, source copy, upload, approval and reconnect', async ({page,context
     await expect(page.locator('#composer')).toBeHidden();await expect(page.locator('#welcome-new')).toBeVisible();await expect(page.locator('#skills-button')).toBeDisabled();
     await page.screenshot({path:'test-results/viewer-home.png',fullPage:true});
     await page.route('**/api/controls?*',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'模拟配置加载失败'})}));
-    await page.locator('#welcome-new').click(); await page.getByRole('button',{name:'▱ '+root,exact:true}).click(); await page.locator('#folder-select').click();
+    await page.locator('#welcome-new').click(); await page.locator('.folder[data-path="' + root + '"]').last().click(); await page.locator('#folder-select').click();
     await expect(page.locator('#settings-state')).toContainText('模拟配置加载失败');await expect(page.locator('#model')).toBeDisabled();
     await page.locator('#skills-button').click();await expect(page.locator('#skill-list')).toContainText('Skills 加载失败');await page.getByRole('button',{name:'关闭 Skills',exact:true}).click();
     await page.locator('#settings-toggle').click();
@@ -220,7 +220,7 @@ test('render, source copy, upload, approval and reconnect', async ({page,context
     await page.setViewportSize({width:1280,height:720});
     await page.reload(); await expect(page.locator('.approval.windows')).toBeVisible();
     const firstId=new URL(page.url()).hash.slice(1);
-    await page.locator('#new').click(); await page.getByRole('button',{name:'▱ '+root,exact:true}).click(); await page.locator('#folder-select').click();
+    await page.locator('#new').click(); await page.locator('.folder[data-path="' + root + '"]').last().click(); await page.locator('#folder-select').click();
     await expect(page.locator('#folder-dialog')).toBeHidden();
     await expect(page.locator('#send')).toBeEnabled(); await page.locator('#prompt').fill('second task'); await page.locator('#send').click();
     await expect(page.locator('.katex')).toBeVisible();
@@ -305,7 +305,7 @@ test('bracket math streams, renders and copies its exact original source',async(
   const app=await serve({staticDir,roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter:new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]})});
   try {
     await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:app.origin});
-    await page.goto(app.launchUrl);await page.locator('#welcome-new').click();await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
+    await page.goto(app.launchUrl);await page.locator('#welcome-new').click();await page.locator('.folder[data-path="' + dir + '"]').last().click();await page.locator('#folder-select').click();
     await expect(page.locator('#send')).toBeEnabled();await page.locator('#prompt').fill('bracket-math');await page.locator('#send').click();
     const body=page.locator('.assistant .markdown');
     await expect(body).toContainText('\\[');await expect(body.locator('.katex')).toHaveCount(0);
@@ -369,7 +369,7 @@ test('two concurrent conversations retain both user inputs across reordered even
       await p.getByRole('button', { name: '关闭查找' }).click();
     };
     for(const p of pages) {
-      await p.locator('#welcome-new').click();await p.getByRole('button',{name:'▱ '+dir,exact:true}).click();await p.locator('#folder-select').click();
+      await p.locator('#welcome-new').click();await p.locator('.folder[data-path="' + dir + '"]').last().click();await p.locator('#folder-select').click();
       await expect(p.locator('#send')).toBeEnabled();ids.push(new URL(p.url()).hash.slice(1));
     }
     for(let round=1;round<=2;round++) {
@@ -424,7 +424,7 @@ test('automatic titles, manual rename, cross-tab events and external refresh',as
   const app=await serve({staticDir,roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,adapter});
   try{
     await page.goto(app.launchUrl);await expect(page.locator('#rename')).toBeHidden();
-    await page.locator('#welcome-new').click();await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
+    await page.locator('#welcome-new').click();await page.locator('.folder[data-path="' + dir + '"]').last().click();await page.locator('#folder-select').click();
     await expect(page.locator('#send')).toBeEnabled();await expect(page.locator('#title')).toHaveText('新任务');
     await page.locator('#prompt').fill('# 自动命名演示\n详细任务内容');await page.locator('#send').click();
     await expect(page.locator('#title')).toHaveText('自动命名演示');
@@ -477,7 +477,7 @@ for (const width of [1280,1920]) test(`long content, streaming and manual readin
     await expect(page.locator('.folder')).toHaveCount(1);
     await fitsViewport(page,'#folder-dialog, .folder');
     await page.screenshot({path:`test-results/viewer-folder-${width}.png`,fullPage:true});
-    await page.getByRole('button',{name:'▱ '+root,exact:true}).click();await page.locator('#folder-select').click();
+    await page.locator('.folder[data-path="' + root + '"]').last().click();await page.locator('#folder-select').click();
     await expect(page.locator('#model')).toBeEnabled();await keyboardFocus(page);
     await expect(page.locator('#model')).toHaveAttribute('title','模型-'+ 'long-model-name-'.repeat(8));
     await fitsViewport(page,'.topbar, .controls, #model');
@@ -559,7 +559,7 @@ test('Gemini dollar math renders without consuming later prose',async({page})=>{
   const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
   const app=await serve({staticDir,roots:[dir],dataDir:path.join(dir,'data'),runtimeDir:path.join(dir,'run'),port:0,antigravity:false,adapter});
   try {
-    await page.goto(app.launchUrl);await page.locator('#welcome-new').click();await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
+    await page.goto(app.launchUrl);await page.locator('#welcome-new').click();await page.locator('.folder[data-path="' + dir + '"]').last().click();await page.locator('#folder-select').click();
     const gemini=String.raw`$\rank(M)=1, M\in\R^n, \Col(Q_2)=\Null(B), \FutureOperator(B)$
 
 $$\begin{aligned}

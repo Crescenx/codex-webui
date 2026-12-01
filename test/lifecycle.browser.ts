@@ -36,7 +36,7 @@ test('Vue remount releases SSE, copy and preview listeners without replaying use
     });
     await page.goto(app.launchUrl); // Login cookie is host-scoped and also serves the Vite test port.
     await page.goto(origin);
-    await page.locator('#welcome-new').click(); await page.getByRole('button', { name: '▱ ' + dir, exact: true }).click(); await page.locator('#folder-select').click();
+    await page.locator('#welcome-new').click(); await page.locator('.folder[data-path="' + dir + '"]').last().click(); await page.locator('#folder-select').click();
     await expect(page.locator('#send')).toBeEnabled(); await page.locator('#prompt').fill('preview'); await page.locator('#send').click();
     await expect(page.locator('a[data-file]')).toBeVisible(); await expect(page.locator('#send')).toBeEnabled();
     const sent = turns;

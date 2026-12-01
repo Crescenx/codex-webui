@@ -55,7 +55,7 @@ test('missing model catalog keeps current effort visible and offers recovery', a
     });
     await page.goto(app.launchUrl);
     await page.locator('#welcome-new').click();
-    await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
+    await page.locator('.folder[data-path="' + dir + '"]').last().click();await page.locator('#folder-select').click();
     await expect(page.getByRole('button',{name:'重新加载模型',exact:true})).toBeVisible();
     await expect(page.locator('#effort')).toHaveValue('medium');
     await expect(page.locator('#effort option:checked')).toContainText('medium');
@@ -81,7 +81,7 @@ test('settings are usable while optional controls remain pending', async ({page}
     });
     await page.goto(app.launchUrl);
     await page.locator('#welcome-new').click();
-    await page.getByRole('button',{name:'▱ '+dir,exact:true}).click();await page.locator('#folder-select').click();
+    await page.locator('.folder[data-path="' + dir + '"]').last().click();await page.locator('#folder-select').click();
     await expect(page.locator('#model')).toBeEnabled();
     await page.locator('#model').selectOption('mock-fast');
     await page.locator('#effort').selectOption('high');

@@ -44,10 +44,10 @@ test('local folder picking, WSL paths, project hierarchy and persistent sidebar 
     waitForCancel = false;
     choice = selected;
     await page.locator('#folder-native').click();
-    await expect(page.locator('#folder-path')).toHaveText(selected);
+    await expect(page.locator('#folder-location')).toHaveValue(selected);
     if (process.env.WSL_DISTRO_NAME) {
       await page.locator('#folder-location').fill(`\\\\wsl.localhost\\${process.env.WSL_DISTRO_NAME}${selected.replaceAll('/', '\\')}`);
-      await page.getByRole('button', { name: '前往', exact: true }).click();
+      await page.locator('#folder-location').press('Enter');
       await expect(page.locator('#folder-location')).toHaveValue(selected);
     }
     await page.screenshot({ path: 'test-results/viewer-folder-picker.png', fullPage: true });
@@ -55,7 +55,7 @@ test('local folder picking, WSL paths, project hierarchy and persistent sidebar 
     await expect(page.locator('#cwd')).toHaveText(selected);
     await expect(page.locator('.project-sessions .thread')).toHaveCount(1);
     await page.locator('.project-new').click();
-    await page.locator('#folder-select').click();
+    await expect(page.locator('#folder-dialog')).toBeHidden();
     await expect(page.locator('.project-sessions .thread')).toHaveCount(2);
     await expect(page.locator('.project-toggle')).toBeDisabled();
     await expect(page.locator('.project-more')).toHaveCount(0);
@@ -74,10 +74,10 @@ test('local folder picking, WSL paths, project hierarchy and persistent sidebar 
       if (++creates === 1) { await oldCreate; await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'obsolete creation failed' }) }); }
       else { await newCreate; await route.continue(); }
     });
-    await page.locator('.project-new').click(); await page.locator('#folder-select').click();
+    await page.locator('#new').click(); await page.locator('.folder[data-path="' + selected + '"]').last().click(); await page.locator('#folder-select').click();
     await expect.poll(() => creates).toBe(1);
     await page.keyboard.press('Escape'); await expect(page.locator('#folder-dialog')).toBeHidden();
-    await page.locator('.project-new').click(); await expect(page.locator('#folder-select')).toBeEnabled();
+    await page.locator('#new').click(); await page.locator('.folder[data-path="' + selected + '"]').last().click(); await expect(page.locator('#folder-select')).toBeEnabled();
     await page.locator('#folder-select').click(); await expect.poll(() => creates).toBe(2);
     // A close event queued by the previous view must not reset this open dialog.
     await page.locator('#folder-dialog').evaluate(el => el.dispatchEvent(new Event('close')));

@@ -1,95 +1,243 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import type { NewThreadOptions } from '../../shared/protocol.ts';
-import type { Directories } from '../api.ts';
+import { computed, nextTick, onBeforeUnmount, reactive, ref } from 'vue';
 import { useViewer } from '../store.ts';
-const store = useViewer(), dialog = ref<HTMLDialogElement>();
-defineProps<{ mobile?: boolean }>();
-const emit = defineEmits<{ created: [] }>();
-const folders = ref<Directories>({ roots: [], path: null, directories: [] }), creating = ref(false), loading = ref(false), picking = ref(false);
-const location = ref(''), error = ref(''), fixedDirectory = ref(false);
-const options = ref<NewThreadOptions>(), model = ref(''), context = ref(false), optionsLoading = ref(false), optionsError = ref('');
-const contextReason = computed(() => {
-  if(optionsLoading.value) return '正在检查模型能力…';
-  if(!options.value) return '模型能力暂不可用，可重试或使用默认设置创建普通任务';
-  if(options.value.contextReason) return options.value.contextReason;
-  const support=options.value.models.find(m=>m.model===model.value)?.supportsExperimentalContext;
-  return support===true?'':support===false?'所选模型不支持实验上下文管理':'所选模型的上下文能力尚未确认';
+import { buildBreadcrumbs, computeTabCompletion, filterCandidates, folderEnv, folderName, inferHomeDir,
+  isAuthorizedPath, parseInputForCompletion, recentDirectories, shortenWslPath, toWindowsDisplayPath,
+  virtualChildrenForAncestor, type FolderEnv } from '../folder-picker.ts';
+
+const store = useViewer();
+const dialog = ref<HTMLDialogElement>(), input = ref<HTMLInputElement>();
+const roots = ref<string[]>([]), env = ref<FolderEnv>('wsl'), browsedDir = ref<string | null>(null);
+const location = ref(''), error = ref(''), loading = ref(false), picking = ref(false), creating = ref(false);
+const highlightedIndex = ref(0), highlightExplicit = ref(false);
+const dirCache = reactive(new Map<string, string[]>());
+const home = computed(() => inferHomeDir(roots.value));
+const parsed = computed(() => parseInputForCompletion(location.value, browsedDir.value, home.value));
+const envRoots = computed(() => roots.value.filter(p => folderEnv(p) === env.value));
+const recentDirs = computed(() => recentDirectories(store.threads.value, store.activityAt, roots.value, env.value));
+const rootView = computed(() => !browsedDir.value && parsed.value.mode === 'filter' && !parsed.value.prefix);
+const breadcrumbs = computed(() => buildBreadcrumbs(parsed.value.baseDir, roots.value, home.value));
+const authorized = (path: string) => isAuthorizedPath(path, roots.value);
+const rootSections = computed(() => {
+  const recent = new Set(recentDirs.value);
+  return [
+    { label: '最近使用', paths: recentDirs.value },
+    { label: '已授权目录', paths: envRoots.value.filter(p => !recent.has(p)) },
+  ];
 });
-watch(contextReason, reason => { if(reason)context.value=false; });
-let controller: AbortController | undefined;
-let optionsController: AbortController | undefined;
-async function loadOptions(path: string) {
-  optionsController?.abort();const job=new AbortController();optionsController=job;
-  optionsLoading.value=true;optionsError.value='';options.value=undefined;context.value=false;model.value='';
-  try { const result=await store.newThreadOptions(path,job.signal);if(!job.signal.aborted){options.value=result;model.value=result.defaultModel;} }
-  catch(e){if(!job.signal.aborted)optionsError.value=e instanceof Error?e.message:String(e);}
-  finally{if(!job.signal.aborted)optionsLoading.value=false;}
+const candidates = computed(() => {
+  if (rootView.value) return rootSections.value.flatMap(section => section.paths);
+  const { baseDir, prefix, needsServerResolve } = parsed.value;
+  if (needsServerResolve) return [];
+  const paths = baseDir
+    ? [...dirCache.get(baseDir) || [], ...virtualChildrenForAncestor(baseDir, roots.value)]
+    : [...recentDirs.value, ...envRoots.value];
+  return filterCandidates([...new Set(paths)], prefix);
+});
+const sections = computed(() => rootView.value ? rootSections.value : [{ label: '', paths: candidates.value }]);
+const targetPath = computed(() => {
+  const { exactDir, needsServerResolve, mode, prefix } = parsed.value;
+  if (!exactDir || needsServerResolve || !authorized(exactDir) || (mode === 'filter' && prefix)) return null;
+  if (exactDir === browsedDir.value || roots.value.includes(exactDir) || candidates.value.includes(exactDir)) return exactDir;
+  return null;
+});
+const busy = computed(() => creating.value || picking.value);
+const displayPath = (path: string, recent: boolean) => env.value === 'windows' ? toWindowsDisplayPath(path) : recent ? shortenWslPath(path, home.value) : path;
+const focusInput = () => nextTick(() => input.value?.focus());
+function resetHighlight() { highlightedIndex.value = 0; highlightExplicit.value = false; }
+
+let controller: AbortController | undefined, read: AbortController | undefined, picker: AbortController | undefined;
+function cancelRead() { read?.abort(); read = undefined; loading.value = false; }
+function cancelPick() { picker?.abort(); picker = undefined; picking.value = false; }
+function close() {
+  controller?.abort(); cancelRead(); cancelPick();
+  dirCache.clear(); roots.value = []; creating.value = false;
 }
-async function show(path?: string, fixed = false) {
-  close(); const job = new AbortController(); controller = job;
-  fixedDirectory.value = fixed && !!path;
-  optionsController?.abort(); options.value=undefined;context.value=false;model.value='';optionsLoading.value=false;optionsError.value='';
-  if (!dialog.value?.open) dialog.value?.showModal();
-  error.value = '';
-  if (fixedDirectory.value && path) {
-    folders.value = { roots: [], path, directories: [] };
-    location.value = path;
-    void loadOptions(path);
-    return;
-  }
-  loading.value = true; error.value = '';
-  try { const result = await store.directories(path, job.signal); if (!job.signal.aborted) { folders.value = result; location.value = result.path || ''; if(result.path)void loadOptions(result.path); } }
-  catch (e) { if (!job.signal.aborted) error.value = e instanceof Error ? e.message : String(e); }
-  finally { if (!job.signal.aborted) loading.value = false; }
+function rootViewFor(segment: FolderEnv) {
+  cancelRead(); cancelPick(); env.value = segment; browsedDir.value = null; location.value = ''; error.value = '';
+  resetHighlight(); void focusInput();
 }
-function close() { controller?.abort(); optionsController?.abort(); creating.value = false; loading.value = false; picking.value = false; optionsLoading.value=false; }
-async function pick() {
-  if (picking.value || loading.value || creating.value) return;
-  controller?.abort(); const job = new AbortController(); controller = job;
-  picking.value = true; error.value = '';
+function cache(path: string, children: string[]) {
+  dirCache.set(path, children);
+  if (dirCache.size > 64) dirCache.delete(dirCache.keys().next().value!);
+}
+async function fetchDir(path: string, resolve = false) {
+  cancelRead();
+  if (!resolve && (!authorized(path) || dirCache.has(path))) return;
+  const job = read = new AbortController();
+  loading.value = true;
   try {
-    const result = await store.pickDirectory(folders.value.path || undefined, job.signal);
-    if (!job.signal.aborted && result.path) { picking.value = false; await show(result.path); }
+    const result = await store.directories(path, job.signal);
+    if (job.signal.aborted || !result.path) return;
+    roots.value = result.roots;
+    cache(result.path, result.directories);
+    if (resolve || (path !== result.path && parsed.value.exactDir === path)) {
+      browsedDir.value = result.path; location.value = result.path; env.value = folderEnv(result.path);
+      resetHighlight();
+    } else if (path !== result.path) cache(path, result.directories);
   } catch (e) { if (!job.signal.aborted) error.value = e instanceof Error ? e.message : String(e); }
-  finally { if (controller === job) picking.value = false; }
+  finally { if (read === job) { read = undefined; loading.value = false; } }
 }
-async function create() {
-  if (!folders.value.path || creating.value || loading.value || picking.value || error.value) return; creating.value = true;
+function enterDirectory(path: string, keepLocation = false) {
+  browsedDir.value = path;
+  if (!keepLocation) location.value = path;
+  env.value = path === '/mnt' ? 'windows' : folderEnv(path);
+  error.value = ''; resetHighlight(); void focusInput();
+  return fetchDir(path);
+}
+function goUp() {
+  const dir = parsed.value.baseDir;
+  if (!dir || dir === '/' || dir === '/mnt') return rootViewFor(env.value);
+  return enterDirectory(dir.slice(0, dir.lastIndexOf('/')) || '/');
+}
+function onInput() {
+  error.value = ''; resetHighlight();
+  if (!location.value) return rootViewFor(env.value);
+  const { envHint, mode, baseDir, exactDir, prefix, needsServerResolve } = parsed.value;
+  if (envHint) env.value = envHint;
+  if (mode === 'path' && baseDir && !needsServerResolve) {
+    if (!prefix && exactDir && authorized(exactDir)) browsedDir.value = exactDir;
+    void fetchDir(baseDir);
+  } else if (baseDir && mode === 'filter') void fetchDir(baseDir);
+  else cancelRead();
+}
+async function show(path?: string) {
+  close();
+  const job = controller = new AbortController();
+  rootViewFor('wsl');
+  if (!dialog.value?.open) dialog.value?.showModal();
+  loading.value = true;
+  try {
+    const result = await store.directories(undefined, job.signal);
+    if (job.signal.aborted) return;
+    roots.value = result.roots;
+    loading.value = false;
+    if (path) await enterDirectory(path);
+    else if (location.value) onInput();
+    else if (roots.value.length && roots.value.every(p => folderEnv(p) === 'windows')) env.value = 'windows';
+  } catch (e) { if (!job.signal.aborted) error.value = e instanceof Error ? e.message : String(e); }
+  finally { if (!job.signal.aborted) { if (!read) loading.value = false; void focusInput(); } }
+}
+async function pick() {
+  if (busy.value) return;
+  cancelRead(); dirCache.clear(); error.value = '';
+  const job = picker = new AbortController();
+  picking.value = true;
+  try {
+    const result = await store.pickDirectory(browsedDir.value || undefined, job.signal);
+    if (!job.signal.aborted && result.path) await show(result.path);
+  } catch (e) { if (!job.signal.aborted) error.value = e instanceof Error ? e.message : String(e); }
+  finally { if (picker === job) { cancelPick(); void focusInput(); } }
+}
+async function create(path = targetPath.value) {
+  if (!path || !authorized(path) || busy.value || error.value) return;
+  creating.value = true;
   const opened = controller;
   const valid = () => opened === controller && !opened?.signal.aborted;
-  try {
-    await store.createThread(folders.value.path, model.value ? { model: model.value, contextManagement: context.value && !contextReason.value } : undefined);
-    if (valid()) { dialog.value?.close(); emit('created'); }
-  } catch (e) { if (valid()) error.value = e instanceof Error ? e.message : String(e); }
+  try { await store.createThread(path); if (valid()) dialog.value?.close(); }
+  catch (e) { if (valid()) error.value = e instanceof Error ? e.message : String(e); }
   finally { if (valid()) creating.value = false; }
+}
+function onKeydown(event: KeyboardEvent) {
+  if (event.isComposing || busy.value) return;
+  const paths = candidates.value, selected = paths[highlightedIndex.value];
+  if (event.altKey && event.key === 'ArrowUp') { event.preventDefault(); void goUp(); return; }
+  if (paths.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    event.preventDefault();
+    highlightedIndex.value = (highlightedIndex.value + (event.key === 'ArrowDown' ? 1 : -1) + paths.length) % paths.length;
+    highlightExplicit.value = true;
+    void nextTick(() => dialog.value?.querySelector('.folder.highlighted')?.scrollIntoView({ block: 'nearest' }));
+  } else if (paths.length && event.key === 'Tab' && !event.shiftKey) {
+    event.preventDefault();
+    const result = computeTabCompletion({ candidates: paths, highlightedIndex: highlightedIndex.value, highlightExplicit: highlightExplicit.value,
+      prefix: parsed.value.prefix, windowsSyntax: parsed.value.windowsSyntax, env: env.value });
+    if (result) {
+      location.value = result.nextInput;
+      if (result.enteredDir) void enterDirectory(result.enteredDir, true);
+      else onInput();
+    }
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    const { prefix, mode, exactDir, needsServerResolve } = parsed.value;
+    if (highlightExplicit.value && selected) void enterDirectory(selected);
+    else if (needsServerResolve || /^\\\\wsl(?:\.localhost|\$)\\/i.test(location.value.trimStart())) void fetchDir(location.value.trimStart(), true);
+    else if (prefix && selected && selected !== exactDir) void enterDirectory(selected);
+    else if (mode === 'path' && exactDir && !authorized(exactDir) && virtualChildrenForAncestor(exactDir, roots.value).length) void enterDirectory(exactDir);
+    else if (mode === 'path' && exactDir && exactDir !== browsedDir.value) void fetchDir(exactDir, true);
+    else if (targetPath.value) void create();
+    else if (selected) void enterDirectory(selected);
+  }
+}
+
+// The first click replaces the row. The browser's second click still carries its native click count.
+let clickedPath: string | null = null;
+function clickRow(path: string) { clickedPath = path; void enterDirectory(path); }
+function secondClick(event: MouseEvent) {
+  if (event.detail === 2 && clickedPath && clickedPath === browsedDir.value) {
+    event.stopPropagation();
+    if (authorized(clickedPath)) void create(clickedPath);
+  } else clickedPath = null;
 }
 onBeforeUnmount(close);
 defineExpose({ show });
 </script>
+
 <template>
-  <dialog id="folder-dialog" class="workspace-dialog" ref="dialog" aria-labelledby="folder-title" @close="!dialog?.open && close()"><header class="dialog-header"><h2 id="folder-title">新建任务</h2><button type="button" class="quiet" aria-label="关闭" @click="dialog?.close()">关闭</button></header><div class="dialog-body">
-    <template v-if="!fixedDirectory">
-    <p class="subtle">{{ mobile || store.remote ? '浏览 ' + (store.hostName || '当前电脑') + ' 上的项目；任务在这台电脑执行。' : '选择 Windows 本地文件夹，或浏览 WSL 中的项目。' }}</p>
-    <button v-if="!mobile && !store.remote" id="folder-native" class="primary" :disabled="picking || loading || creating" @click="pick">{{ picking ? '请在系统窗口中选择…' : '浏览本地文件夹…' }}</button>
-    <button v-if="picking" id="folder-cancel-pick" class="quiet" @click="close">取消选择，返回目录浏览</button>
-    <form class="folder-location" @submit.prevent="show(location || undefined)">
-      <label class="sr-only" for="folder-location">文件夹路径</label><input id="folder-location" v-model="location" placeholder="WSL 路径或 C:\Users\…" :disabled="picking || creating" autocomplete="off" spellcheck="false"><button class="quiet" :disabled="picking || creating || loading">前往</button>
-    </form>
-    </template>
-    <p id="folder-error" role="alert" :hidden="!error">{{ error }}</p>
-    <div v-if="!fixedDirectory" class="folder-navigation"><button id="folder-up" class="quiet" :disabled="picking || loading || creating || !folders.path" @click="show(folders.path && !folders.roots.includes(folders.path) ? folders.path.slice(0, folders.path.lastIndexOf('/')) || '/' : undefined)">↑ 上一级</button><button class="quiet" :disabled="picking || loading || creating" @click="show()">项目位置</button></div>
-    <p id="folder-path" class="subtle">{{ folders.path || '项目位置' }}</p><div v-if="!fixedDirectory" id="folders" :aria-busy="loading"><p v-if="loading" class="subtle">正在读取文件夹…</p><template v-else><button v-for="dir in folders.directories" :key="dir" class="folder" :disabled="picking || creating" @click="show(dir)">▱ {{ dir }}</button><p v-if="!folders.directories.length" class="subtle">此目录没有子文件夹，可直接在此新建任务。</p></template></div>
-    <fieldset v-if="folders.path" class="new-thread-settings" :disabled="creating || picking || loading || optionsLoading">
-      <legend>会话设置</legend>
-      <label for="new-model">模型</label><select id="new-model" v-model="model" :disabled="!options?.models.length">
-        <option v-if="!model || !options?.models.some(m=>m.model===model)" :value="model">{{ optionsLoading?'正在加载…':model || '使用项目默认模型' }}</option>
-        <option v-for="m in options?.models || []" :key="m.model" :value="m.model">{{ m.displayName }}</option>
-      </select>
-      <label class="context-choice"><input id="new-context" v-model="context" type="checkbox" :disabled="!!contextReason" aria-describedby="new-context-help">实验上下文管理</label>
-      <p id="new-context-help" class="subtle">{{ contextReason || '通过笔记和历史检索延续长任务；仅用于此会话，创建后固定。' }}</p>
-      <p v-if="optionsError" class="subtle" role="status">配置加载失败：{{ optionsError }} <button type="button" class="quiet" @click="loadOptions(folders.path!)">重试</button></p>
-    </fieldset>
-    </div><div class="dialog-actions"><span v-if="!fixedDirectory" class="subtle">{{ picking ? '取消系统选择器即可返回' : '任务将在所选目录中运行' }}</span><button id="folder-select" :disabled="!folders.path || creating || loading || picking || !!error" @click="create">{{ creating ? '正在新建…' : optionsLoading ? '使用项目默认设置新建' : fixedDirectory ? '新建任务' : '在此新建任务' }}</button></div>
+  <dialog id="folder-dialog" ref="dialog" class="workspace-dialog desktop-folder-dialog" aria-labelledby="folder-title"
+    @close="!dialog?.open && close()" @click.capture="secondClick">
+    <header class="dialog-header">
+      <h2 id="folder-title">新建任务</h2>
+      <span v-if="store.remote && store.hostName" class="host-badge">{{ store.hostName }}</span>
+      <div class="folder-env-tabs" role="tablist" aria-label="目录环境">
+        <button v-for="segment in (['wsl', 'windows'] as const)" :key="segment" role="tab" :aria-selected="env === segment"
+          :disabled="busy" @click="rootViewFor(segment)">{{ segment === 'wsl' ? 'WSL' : 'Windows' }}</button>
+      </div>
+      <button type="button" class="quiet" aria-label="关闭" @click="dialog?.close()">关闭</button>
+    </header>
+    <div class="dialog-body">
+      <div class="folder-pathbar">
+        <label class="sr-only" for="folder-location">文件夹路径</label>
+        <input id="folder-location" ref="input" v-model="location" autofocus autocomplete="off" spellcheck="false"
+          :placeholder="env === 'windows' ? '输入路径，如 D:\\... 或按 / 自动补全' : '输入路径，如 /home/... 或按 / 自动补全'"
+          :disabled="busy" @input="onInput" @keydown="onKeydown">
+        <button v-if="location && !busy" class="quiet" aria-label="清空路径" @click="rootViewFor(env)">×</button>
+        <button v-if="!store.remote" id="folder-native" class="quiet folder-native-btn" :disabled="busy || loading" @click="pick">{{ picking ? '选择中…' : '系统选择…' }}</button>
+        <button v-if="picking" id="folder-cancel-pick" class="quiet" @click="cancelPick(); onInput(); focusInput()">取消选择</button>
+      </div>
+      <nav v-if="breadcrumbs.length" class="folder-breadcrumbs" aria-label="当前目录">
+        <button id="folder-up" class="quiet" aria-label="上一级" :disabled="busy" @click="goUp">↑</button>
+        <button class="quiet" :disabled="busy" @click="rootViewFor(env)">{{ env === 'windows' ? 'Windows' : 'WSL' }}</button>
+        <template v-for="(item, idx) in breadcrumbs" :key="item.path">
+          <span aria-hidden="true">›</span>
+          <button class="quiet" :title="item.title" :aria-current="idx === breadcrumbs.length - 1 ? 'location' : undefined"
+            :disabled="busy" @click="enterDirectory(item.path)">{{ item.path === '/mnt' ? '/mnt' : item.label }}</button>
+        </template>
+      </nav>
+      <p id="folder-error" role="alert" :hidden="!error">{{ error }}</p>
+      <div id="folders" :aria-busy="loading">
+        <template v-for="(section, s) in sections" :key="section.label">
+          <h3 v-if="section.label && section.paths.length">{{ section.label }}</h3>
+          <button v-for="(dir, idx) in section.paths" :key="dir" class="folder folder-entry" :data-path="dir" :title="dir"
+            :class="{ highlighted: highlightedIndex === idx + (s ? recentDirs.length : 0) }" :disabled="busy" @click="clickRow(dir)">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+            <span class="folder-name">{{ folderName(dir) }}</span>
+            <span v-if="rootView" class="folder-entry-path">{{ displayPath(dir, s === 0) }}</span>
+            <span v-else-if="!authorized(dir)" class="folder-entry-hint">上级路径</span>
+            <kbd v-if="!rootView && idx === highlightedIndex">Tab</kbd>
+          </button>
+        </template>
+        <p v-if="!candidates.length" class="subtle folder-empty">
+          <template v-if="loading">正在读取目录…</template>
+          <template v-else-if="rootView">{{ env === 'windows' ? '暂无已授权的 Windows 目录，可直接输入 C:\\ 或 D:\\' : '暂无已授权的 WSL 目录' }}</template>
+          <template v-else-if="parsed.prefix">没有匹配「{{ parsed.prefix }}」的子文件夹</template>
+          <template v-else-if="targetPath">此目录没有子文件夹，按 Enter 或点击下方按钮即可在此新建任务</template>
+          <template v-else>暂无已授权的子目录</template>
+        </p>
+      </div>
+    </div>
+    <footer class="dialog-actions">
+      <span class="subtle">↑ ↓ 选择 · Tab 补全 · Enter 确认</span>
+      <button id="folder-select" class="primary" :disabled="!targetPath || busy || !!error" @click="create()">{{ creating ? '正在新建…' : '在此新建任务' }}</button>
+    </footer>
   </dialog>
 </template>

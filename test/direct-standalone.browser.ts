@@ -117,7 +117,7 @@ test('pure static shell connects cross-origin to two independent nodes without g
     // 3. Create tasks on both A and B directly from the standalone shell.
     await page.locator('#host-select').selectOption('node-a');
     await page.locator('#new').click();
-    await page.locator('#folder-dialog').getByRole('button', { name: '▱ ' + project, exact: true }).click();
+    await page.locator('#folder-dialog').locator('.folder[data-path="' + project + '"]').last().click();
     await page.locator('#folder-select').click();
     await expect(page.locator('#send')).toBeEnabled();
     await page.locator('#prompt').fill('render-markdown\n![pixel](pixel.png)\n\n[report](report.pdf)');
@@ -141,7 +141,7 @@ test('pure static shell connects cross-origin to two independent nodes without g
     // 6. Cross-origin attachment upload works directly against node B.
     await page.locator('#host-select').selectOption('node-b');
     await page.locator('#new').click();
-    await page.locator('#folder-dialog').getByRole('button', { name: '▱ ' + project, exact: true }).click();
+    await page.locator('#folder-dialog').locator('.folder[data-path="' + project + '"]').last().click();
     await page.locator('#folder-select').click();
     await expect(page.locator('#send')).toBeEnabled();
     await page.locator('#files').setInputFiles({ name: 'direct.png', mimeType: 'image/png', buffer: pixel });
