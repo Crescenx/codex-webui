@@ -6,7 +6,7 @@ import { createTranscriptMemory } from './transcript.ts';
 import { viewerWindow } from './environment.ts';
 import { hostProtocolVersion, normalizeNodeOrigin } from '../shared/hosts.ts';
 import type { DirectHostEntry, HostInfo, HostsSnapshot } from '../shared/hosts.ts';
-import { exportNodesConfig, importNodesConfig, loadBoundLocalHost, loadDirectNodes, probeNode, saveBoundLocalHost, saveDirectNodes } from './nodes.ts';
+import { defaultDirectNodes, exportNodesConfig, importNodesConfig, loadBoundLocalHost, loadDirectNodes, probeNode, saveBoundLocalHost, saveDirectNodes } from './nodes.ts';
 import type { ProbeResult, StorageIO } from './nodes.ts';
 
 type FleetNode = {
@@ -27,11 +27,11 @@ export function hostRoute(hash: string, localId: string): { hostId: string; thre
   try { return slash < 0 ? { hostId: localId, threadId: decodeURIComponent(value) } : { hostId: decodeURIComponent(value.slice(0, slash)), threadId: decodeURIComponent(value.slice(slash + 1)) }; }
   catch { return { hostId: localId, threadId: '' }; }
 }
-export function createFleet(storage: StorageIO = viewerWindow().localStorage) {
+export function createFleet(storage: StorageIO = viewerWindow().localStorage, defaults: DirectHostEntry[] = defaultDirectNodes()) {
   const nodes = shallowReactive<FleetNode[]>([]);
   const activeId = ref(''), loading = ref(true), error = ref(''), standalone = ref(false), boundLocalId = ref('');
   const client = createClient(), lifecycle = new AbortController();
-  const entries = new Map(loadDirectNodes(storage).map(entry => [entry.origin, entry]));
+  const entries = new Map(loadDirectNodes(storage, defaults).map(entry => [entry.origin, entry]));
   const probes = new Map<string, Promise<ProbeResult>>();
   let localId = '', nodeKey = 0;
   const active = computed(() => nodes.find(node => node.info.id === activeId.value));
@@ -144,6 +144,14 @@ export function createFleet(storage: StorageIO = viewerWindow().localStorage) {
     }
     return result;
   }
+  async function restoreDefaultNodes() {
+    const result: { added: number; skipped: number } = { added: 0, skipped: 0 };
+    for (const entry of defaults) {
+      if (await register({ ...entry }, true)) ++result.added;
+      else ++result.skipped;
+    }
+    return result;
+  }
   async function reconnect(hostId: string, threadId?: string): Promise<FleetNode | undefined> {
     const node = nodes.find(candidate => candidate.info.id === hostId);
     if (!node) return;
@@ -200,8 +208,8 @@ export function createFleet(storage: StorageIO = viewerWindow().localStorage) {
     return select(target.hostId, target.threadId);
   }
   function dispose() { lifecycle.abort(); client.dispose(); for (const node of nodes) disposeNode(node); }
-  return { nodes, activeId, active, loading, error, standalone, boundLocalId, start, select, route, follow, dispose, stashDrafts, reconnect,
-    addNode, removeNode, importNodes, exportNodes: () => exportNodesConfig([...entries.values()]), setBoundLocalHost, refreshDirectNodes,
+  return { nodes, activeId, active, loading, error, standalone, boundLocalId, hasDefaultNodes: defaults.length > 0, start, select, route, follow, dispose, stashDrafts, reconnect,
+    addNode, removeNode, importNodes, restoreDefaultNodes, exportNodes: () => exportNodesConfig([...entries.values()]), setBoundLocalHost, refreshDirectNodes,
   };
 }
 export type Fleet = ReturnType<typeof createFleet>;

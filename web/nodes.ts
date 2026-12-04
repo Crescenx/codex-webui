@@ -25,7 +25,18 @@ function parseEntries(values: unknown[], ignoreInvalid = false): DirectHostEntry
   return [...entries.values()];
 }
 
-export function loadDirectNodes(storage: StorageIO): DirectHostEntry[] {
+export function defaultDirectNodes(raw?: string): DirectHostEntry[] {
+  const source = raw ?? (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_DEFAULT_NODES;
+  if (typeof source !== 'string' || !source.trim()) return [];
+  try { return importNodesConfig(source); } catch { return []; }
+}
+
+export function hasSavedDirectNodes(storage: StorageIO): boolean {
+  try { return storage.getItem(nodesKey) !== null; } catch { return false; }
+}
+
+export function loadDirectNodes(storage: StorageIO, defaults = defaultDirectNodes()): DirectHostEntry[] {
+  if (!hasSavedDirectNodes(storage)) return defaults.map(entry => ({ ...entry }));
   try {
     const entries: unknown = JSON.parse(storage.getItem(nodesKey) || '[]');
     return Array.isArray(entries) ? parseEntries(entries, true) : [];

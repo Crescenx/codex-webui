@@ -5,7 +5,7 @@ import { normalizeNodeOrigin } from '../shared/hosts.ts';
 import { createClient } from '../web/api.ts';
 import { createFleet } from '../web/fleet.ts';
 import { renderMarkdown } from '../web/markdown.ts';
-import { exportNodesConfig, importNodesConfig, loadBoundLocalHost, loadDirectNodes, probeNode, saveBoundLocalHost, saveDirectNodes } from '../web/nodes.ts';
+import { defaultDirectNodes, exportNodesConfig, importNodesConfig, loadBoundLocalHost, loadDirectNodes, probeNode, saveBoundLocalHost, saveDirectNodes } from '../web/nodes.ts';
 
 const origin = 'https://node-b.tail.test';
 const host = { id: 'host-b', name: 'Computer B', protocolVersion: 1, origin, capabilities: { directAuth: true, downloadTickets: true } };
@@ -199,4 +199,42 @@ test('HTML fallback restores an offline node without opening SSE until selected'
   assert.equal(fleet.active.value?.info.online, true);
   assert.equal(Events.streams.length, 1);
   assert.equal(Events.streams[0]?.url, origin + '/api/events');
+});
+
+test('VITE_DEFAULT_NODES seeds fresh browsers, respects explicit removal, and can be restored on demand', async t => {
+  installEvents(t);
+  const parsed = defaultDirectNodes(JSON.stringify([{ name: '河套电脑', origin }]));
+  assert.deepEqual(parsed, [{ name: '河套电脑', origin }]);
+  assert.deepEqual(defaultDirectNodes('invalid-not-url'), []);
+  assert.deepEqual(defaultDirectNodes(''), []);
+
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url === '/api/hosts') return new Response('Not found', { status: 404 });
+    assert.equal(url, origin + '/api/host');
+    return Response.json(host);
+  });
+
+  const storage = memoryStorage();
+  const first = createFleet(storage, parsed);
+  t.after(() => first.dispose());
+  await first.start();
+  assert.equal(first.standalone.value, true);
+  assert.equal(first.hasDefaultNodes, true);
+  assert.equal(first.nodes.length, 1);
+  assert.equal(first.nodes[0]?.info.id, host.id);
+  assert.equal(first.nodes[0]?.info.name, '河套电脑');
+  assert.equal(Events.streams.length, 1);
+
+  // Removing all nodes persists an explicit empty list so reload does not resurrect them.
+  first.removeNode(host.id);
+  assert.deepEqual(loadDirectNodes(storage, parsed), []);
+  const reloaded = createFleet(storage, parsed);
+  t.after(() => reloaded.dispose());
+  await reloaded.start();
+  assert.equal(reloaded.nodes.length, 0);
+
+  // Explicitly restoring defaults brings missing default nodes back without duplicating existing ones.
+  assert.deepEqual(await reloaded.restoreDefaultNodes(), { added: 1, skipped: 0 });
+  assert.deepEqual(await reloaded.restoreDefaultNodes(), { added: 0, skipped: 1 });
+  assert.equal(reloaded.nodes.length, 1);
 });

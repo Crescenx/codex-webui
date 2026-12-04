@@ -39,6 +39,12 @@ function exportConfig() {
     message.value = '节点列表已复制。';
   });
 }
+function restoreDefaults() {
+  return run(async () => {
+    const result = await props.fleet.restoreDefaultNodes();
+    message.value = result.added ? `已载入 ${result.added} 台默认电脑。` : '默认电脑已全部在列表中。';
+  });
+}
 defineExpose({ show: () => dialog.value?.showModal() });
 </script>
 
@@ -71,7 +77,10 @@ defineExpose({ show: () => dialog.value?.showModal() });
         <label>节点地址<input v-model="origin" type="url" placeholder="https://pc.tailxxxx.ts.net" required></label>
         <label>名称（可选）<input v-model="name" type="text"></label>
         <label class="node-offline"><input v-model="allowOffline" type="checkbox"> 离线时仍保存</label>
-        <div><button type="submit" class="primary" :disabled="busy">连接并添加</button></div>
+        <div class="node-actions">
+          <button type="submit" class="primary" :disabled="busy">连接并添加</button>
+          <button v-if="fleet.hasDefaultNodes" type="button" class="quiet" :disabled="busy" @click="restoreDefaults">载入默认电脑</button>
+        </div>
       </form>
       <details class="node-config">
         <summary>导入 / 导出节点列表</summary>
