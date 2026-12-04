@@ -4,15 +4,17 @@ import { viewerDocument, viewerWindow, viewerRoot } from '../environment.ts';
 import { computed, nextTick, ref, watch } from 'vue';
 import { modeLabel, modelSupportsMode } from '../../shared/protocol.ts';
 import type { Skill } from '../../shared/protocol.ts';
+import type { ThreadSearchHit } from '../../shared/references.ts';
 import { settingsForModel } from '../model-choice.ts';
 import {runtimeForModel} from '../../shared/runtime.ts';
 import { useViewer } from '../store.ts';
 import AutoReviewRecovery from './AutoReviewRecovery.vue';
 import PermissionSelect from './PermissionSelect.vue';
 import GoalPanel from './GoalPanel.vue';
-import ReferenceDialog from './ReferenceDialog.vue';
+import SessionPicker from './SessionPicker.vue';
 import ReferenceCard from './ReferenceCard.vue';
 import { matchingSkills, skillTrigger } from '../skills.ts';
+import { relativeSessionTime, sessionRuntimeLabel, sessionTrigger, shortDirectory, useSessionSearch } from '../references.ts';
 const emit = defineEmits<{ skills: [query?: string] }>();
 const props = defineProps<{ mobile?: boolean }>();
 const store = useViewer(), { current, draft, active, approvals, canSend } = store;
@@ -26,26 +28,54 @@ async function downloadAttachment(attachmentId: string) {
 }
 const files = ref<HTMLInputElement>(), form = ref<HTMLFormElement>(), dragging = ref(false);
 const goalPanel = ref<InstanceType<typeof GoalPanel>>();
-const referenceDialog = ref<InstanceType<typeof ReferenceDialog>>();
-const grantedSessions=computed(()=>current.value?.references?.filter(r=>r.kind==='session' && r.active && !r.revoked) || []);
+const sessionPicker = ref<InstanceType<typeof SessionPicker>>();
 const prompt = ref<HTMLTextAreaElement>(), caret = ref(0), suggest = ref(false), composing = ref(false), candidate = ref(0);
 const settings = ref<HTMLDialogElement>(), settingsTarget = ref<HTMLElement>();
 defineExpose({ openSettings: () => settings.value?.showModal(), focus: () => { const el=prompt.value; if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);} } });
 const trigger = computed(() => skillTrigger(draft.value?.text || '', caret.value));
 const candidates = computed(() => trigger.value && !loading.value ? matchingSkills(catalog.value?.skills.filter(s => s.enabled) || [], trigger.value.query).slice(0, 8) : []);
 const suggestionsOpen = computed(() => suggest.value && !composing.value && !!trigger.value && candidates.value.length > 0);
-function trackCaret() { caret.value = prompt.value?.selectionStart || 0; suggest.value = true; candidate.value = 0; }
+const sessionToken = computed(() => sessionTrigger(draft.value?.text || '', caret.value));
+const sessionQuery = computed(() => suggest.value && !composing.value && current.value ? sessionToken.value?.query ?? null : null);
+const { hits: sessionCandidates, pending: sessionsPending, warning: sessionWarning, error: sessionError } = useSessionSearch(store, () => sessionQuery.value, () => store.state.currentId, () => current.value?.cwd);
+const sessionSuggestionsOpen = computed(() => sessionQuery.value !== null);
+function trackCaret() {
+  const el = prompt.value;
+  caret.value = el?.selectionStart || 0;
+  suggest.value = !!el && el.selectionStart === el.selectionEnd;
+  candidate.value = 0;
+}
 function edit(event: Event) { store.setText((event.target as HTMLTextAreaElement).value); trackCaret(); }
 async function chooseSkill(skill: Skill) {
   const token = trigger.value; if (!token) return;
-  const text = draft.value?.text || '';
   store.toggleSkill(skill);
-  store.setText(text.slice(0, token.start) + text.slice(token.end));
+  await removeTrigger(token);
+}
+function chooseSession(hit: ThreadSearchHit) {
+  const token = sessionToken.value;
+  if (!token || !current.value) return;
+  store.attachSessionReference(current.value.id, hit);
+  void removeTrigger(token);
+}
+async function removeTrigger(token: { start: number; end: number }) {
+  const text = draft.value?.text || '';
   suggest.value = false;
-  await nextTick(); prompt.value?.focus(); prompt.value?.setSelectionRange(token.start, token.start); caret.value = token.start;
+  store.setText(text.slice(0, token.start) + text.slice(token.end));
+  await nextTick();
+  prompt.value?.focus();
+  prompt.value?.setSelectionRange(token.start, token.start);
+  caret.value = token.start;
 }
 watch(() => current.value?.id, () => { suggest.value = false; candidate.value = 0; });
-watch(candidate, () => void nextTick(() => viewerDocument().getElementById('skill-candidate-' + candidate.value)?.scrollIntoView({ block: 'nearest' })));
+watch(sessionCandidates, (hits, before) => {
+  const id = before[candidate.value]?.id;
+  candidate.value = Math.max(0, hits.findIndex(hit => hit.id === id));
+});
+watch(candidate, () => void nextTick(() => {
+  const prefix = sessionSuggestionsOpen.value ? 'session' : 'skill';
+  if (!sessionSuggestionsOpen.value && !suggestionsOpen.value) return;
+  viewerDocument().getElementById(prefix + '-candidate-' + candidate.value)?.scrollIntoView({ block: 'nearest' });
+}));
 const loading = computed(() => !current.value || (store.state.hydrating || draft.value?.loading) && (!draft.value?.catalog.models.length || !draft.value?.catalog.modes.length));
 const catalog = computed(() => draft.value?.catalog);
 const desired = computed(() => draft.value?.switching || draft.value?.desired || current.value?.settings);
@@ -89,7 +119,22 @@ function paste(event: ClipboardEvent) { const list = transferredFiles(event.clip
 function drop(event: DragEvent) { dragging.value = false; const list = transferredFiles(event.dataTransfer); if (list.length) { event.preventDefault(); void store.addFiles(list); } }
 function dragover(event: DragEvent) { if (event.dataTransfer?.types.includes('Files')) { event.preventDefault(); dragging.value = true; } }
 function keydown(event: KeyboardEvent) {
-  if (event.isComposing || composing.value) return;
+  if (event.isComposing || composing.value || (event.key === 'Enter' && event.keyCode === 229)) return;
+  if (sessionSuggestionsOpen.value) {
+    const list = sessionCandidates.value;
+    if (event.key === 'Escape') { event.preventDefault(); suggest.value = false; return; }
+    if (list.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+      event.preventDefault();
+      candidate.value = (candidate.value + (event.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length;
+      return;
+    }
+    if (list.length && !event.shiftKey && (event.key === 'Enter' || event.key === 'Tab')) {
+      event.preventDefault();
+      chooseSession(list[candidate.value] || list[0]!);
+      return;
+    }
+    if (event.key === 'Tab') suggest.value = false;
+  }
   if (suggestionsOpen.value) {
     if (event.key === 'Escape') { event.preventDefault(); suggest.value = false; return; }
     if (['ArrowDown', 'ArrowUp'].includes(event.key)) { event.preventDefault(); candidate.value = (candidate.value + (event.key === 'ArrowDown' ? 1 : -1) + candidates.value.length) % candidates.value.length; return; }
@@ -142,19 +187,36 @@ function keydown(event: KeyboardEvent) {
       </div>
     </details>
     <div id="attachments"><span v-if="draft?.attachments.length || draft?.uploads.length" class="subtle">附件发送到：{{ store.hostName || '当前会话所在电脑' }}</span><span v-for="a in draft?.attachments || []" :key="a.id" class="attachment"><img v-if="a.mime.startsWith('image/')" :crossorigin="store.crossOrigin ? 'anonymous' : undefined" :src="store.apiUrl('/attachments/' + a.id)" :alt="a.name">{{ a.name }}<button type="button" class="quiet" :aria-label="'移除附件 ' + a.name" @click="store.removeAttachment(a.id)">×</button></span><span v-for="upload in draft?.uploads || []" :key="upload.id" class="attachment" :data-upload-id="upload.id"><span>{{ upload.file.name }} <small role="status">{{ { pending: '等待上传', uploading: '正在上传', failed: '上传失败', unknown: '上传结果未知' }[upload.status] }}</small><small v-if="upload.error" role="alert"> · {{ upload.error }}</small></span><button v-if="upload.status === 'failed' || upload.status === 'unknown'" type="button" class="quiet" :aria-label="'重新上传 ' + upload.file.name" @click="store.retryUpload(upload.id)">重新上传</button><button type="button" class="quiet" :disabled="upload.status === 'uploading'" :aria-label="'移除待上传附件 ' + upload.file.name" @click="store.removeUpload(upload.id)">×</button></span></div>
-    <div class="draft-references"><ReferenceCard v-for="r in draft?.references || []" :key="r.id" :reference="r" removable @remove="store.removeReference(r.id)" /></div>
-    <details v-if="grantedSessions.length" class="session-grants"><summary>已授权 Session · {{ grantedSessions.length }}</summary><div v-for="r in grantedSessions" :key="r.id"><span>{{ r.title }} · 持续只读 </span><button type="button" class="quiet" @click="store.revokeReference(r.id).catch(store.report)">撤销后续读取</button></div><p class="subtle">撤销不会删除 AI 已经读取的内容。</p></details>
+    <div v-if="draft?.references.length" class="draft-references">
+      <ReferenceCard v-for="r in draft.references" :key="r.id" :reference="r" removable @remove="store.removeReference(r.id)" @remove-entry="store.removeReferenceEntry(r.id, $event)" />
+    </div>
     <div class="prompt-area"><div v-if="suggestionsOpen" id="skill-suggestions" class="skill-suggestions"><div id="skill-candidates" role="listbox" aria-label="匹配的技能"><div v-for="(s, i) in candidates" :id="'skill-candidate-' + i" :key="s.path" role="option" :aria-selected="candidate === i" :class="{ highlighted: candidate === i }" @pointerdown.prevent="chooseSkill(s)"><strong>{{ s.name }} <small v-if="draft?.skills.some(v => v.path === s.path)">已选</small></strong><span>{{ s.description }}</span><small v-if="candidates.filter(other => other.name === s.name).length > 1">{{ s.path }}</small></div></div><button type="button" class="quiet" @pointerdown.prevent @click="suggest = false; emit('skills', trigger?.query)">在技能窗口中搜索全部匹配 →</button></div>
-    <label class="sr-only" for="prompt">消息</label><textarea id="prompt" ref="prompt" :value="draft?.text || ''" rows="3" :placeholder="mobile ? '发送消息，继续这项任务…' : '描述任务，输入 $ 查找技能，或粘贴截图与文件…'" :aria-controls="suggestionsOpen ? 'skill-candidates' : undefined" :aria-activedescendant="suggestionsOpen ? 'skill-candidate-' + candidate : undefined" aria-autocomplete="list" @input="edit" @click="trackCaret" @keyup.left="trackCaret" @keyup.right="trackCaret" @compositionstart="composing = true" @compositionend="composing = false; trackCaret()" @blur="suggest = false" @keydown="keydown" @paste="paste"></textarea></div>
+    <div v-if="sessionSuggestionsOpen" class="session-suggestions">
+      <p v-if="sessionWarning || sessionError" class="session-picker-status subtle" role="status">{{ sessionWarning || '跨项目搜索暂不可用' }}</p>
+      <div v-if="sessionCandidates.length" id="session-candidates" class="session-candidate-list" role="listbox" aria-label="匹配的会话">
+        <div v-for="(hit, i) in sessionCandidates" :id="'session-candidate-' + i" :key="hit.id" role="option"
+          class="session-picker-option" :class="{ highlighted: candidate === i }" :aria-selected="candidate === i"
+          @mousedown.prevent @click="chooseSession(hit)">
+          <span class="session-hit-title" :title="hit.title">{{ hit.title }}</span>
+          <span class="session-hit-meta">
+            <span class="session-hit-directory" :title="hit.cwd">{{ shortDirectory(hit.cwd) }}</span>
+            <span class="reference-badge">{{ sessionRuntimeLabel(hit.runtimeId) }}</span>
+            <span class="session-hit-time">{{ relativeSessionTime(hit.updatedAt) }}</span>
+          </span>
+        </div>
+      </div>
+      <p v-else-if="!sessionWarning && !sessionError" class="session-picker-status subtle" role="status">{{ sessionsPending ? '正在搜索…' : '没有匹配的会话' }}</p>
+    </div>
+    <label class="sr-only" for="prompt">消息</label><textarea id="prompt" ref="prompt" :value="draft?.text || ''" rows="3" :placeholder="mobile ? '发送消息，继续这项任务…' : '描述任务，输入 $ 查找技能、@ 引用会话，或粘贴文件…'" :aria-controls="sessionSuggestionsOpen && sessionCandidates.length ? 'session-candidates' : suggestionsOpen ? 'skill-candidates' : undefined" :aria-activedescendant="sessionSuggestionsOpen && sessionCandidates[candidate] ? 'session-candidate-' + candidate : suggestionsOpen ? 'skill-candidate-' + candidate : undefined" aria-autocomplete="list" @input="edit" @click="trackCaret" @keyup.left="trackCaret" @keyup.right="trackCaret" @keyup.home="trackCaret" @keyup.end="trackCaret" @compositionstart="composing = true" @compositionend="composing = false; trackCaret()" @blur="suggest = false" @keydown="keydown" @paste="paste"></textarea></div>
     <div class="composer-actions"><button id="attach" type="button" class="quiet" title="添加附件" @click="files?.click()">＋ 附件</button><input id="files" ref="files" type="file" multiple hidden @change="upload">
-      <button v-if="!mobile && catalog?.capabilities?.references" type="button" class="quiet" :disabled="!catalog.capabilities.references.session || loading" :title="catalog.capabilities.references.reason || '让 AI 按需读取另一个会话'" @click="referenceDialog?.showSession()">＋ Session</button>
+      <button type="button" class="quiet" :disabled="!current" @click="sessionPicker?.show()">＋ 引用</button>
       <span id="hint" :class="{ running: active && !approvals.length }">{{ draft?.stopping ? '正在停止…' : draft?.sending ? '正在提交…' : draft?.uploading ? '正在上传…' : active ? approvals.length ? '等待审批 / 回答；可追加消息或打断' : mobile ? '正在执行，可追加消息' : 'Enter 排队追加 · Shift+Enter 换行' : mobile ? '' : 'Enter 发送 · Shift+Enter 换行' }}</span>
       <button id="stop" type="button" class="quiet" :hidden="!active && current?.goal?.status !== 'active'" :disabled="draft?.sending || draft?.stopping || draft?.goalSaving || draft?.uncertain" :title="current?.goal?.status === 'active' ? '暂停 Goal 并停止当前轮次' : '停止当前轮次'" @click="store.interrupt()">■ 停止</button>
       <button v-if="active && (!mobile || draft?.queued.length || draft?.text.trim() || draft?.attachments.length || draft?.references.length)" id="send-interrupt" type="button" class="quiet" :disabled="!canSend || store.contextBlocked.value || (!draft?.queued.length && !draft?.text.trim() && !draft?.attachments.length && !draft?.references.length)" title="停止当前任务，将全部待接收消息和输入框内容按顺序一起发送" @click="store.send('interrupt')">{{ draft?.queued.length ? '打断并发送全部' : '打断并发送' }}</button>
       <button id="send" type="submit" :disabled="!canSend" :title="sendReason">{{ active ? '排队追加 ↑' : draft?.queued.length ? '发送全部 ↑' : '发送 ↑' }}</button>
     </div>
   </form>
-  <ReferenceDialog ref="referenceDialog" />
+  <SessionPicker ref="sessionPicker" :mobile="mobile" />
 </template>
 <style scoped>
 .attachment button { flex-shrink: 0; white-space: nowrap; }

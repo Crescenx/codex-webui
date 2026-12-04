@@ -13,7 +13,7 @@ import ApprovalCard from './components/ApprovalCard.vue';
 import MobileFolderDialog from './components/MobileFolderDialog.vue';
 import NameDialog from './components/NameDialog.vue';
 import SkillsDialog from './components/SkillsDialog.vue';
-import { viewerWindow } from './environment.ts';
+import { closeMobileDialog } from './environment.ts';
 
 const props = defineProps<{ node: FleetNavigation['nodes'][number]; fleet: FleetNavigation; files: FileActions; listing: boolean; syncing?: boolean }>();
 const emit = defineEmits<{ select: [hostId: string, threadId: string]; browse: []; conversation: [] }>();
@@ -46,10 +46,8 @@ async function action(kind: 'find' | 'rename') {
   else name.value?.show();
 }
 async function closeSheet(dialog?: HTMLDialogElement) {
-  if (!dialog) return;
-  const win = viewerWindow();
-  const closed = win.history.state?.viewerDialog === dialog.id ? new Promise<void>(resolve => win.addEventListener('popstate', () => resolve(), { once: true })) : Promise.resolve();
-  dialog.close(); await closed; await nextTick();
+  await closeMobileDialog(dialog);
+  await nextTick();
 }
 defineExpose({ showNew: (path?: string) => folder.value?.show(path, !!path), showName: (id: string) => name.value?.show(id) });
 </script>

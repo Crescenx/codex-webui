@@ -92,15 +92,29 @@ function preferredOrder(records:Obj[],query:string,excerpts:Map<number,string>):
   return ranked.filter(r=>r!==undefined).sort((a,b)=>b.priority-a.priority||b.matches-a.matches||Number(b.user)-Number(a.user)||b.index-a.index).map(entry=>entry.index);
 }
 
+// A compound command's exit code cannot verify an earlier test or a quoted example.
+const testCommand=/^(?:(?:\/[\w./-]+\/)?(?:zsh|bash|sh) -l?c ["'])?(?:cargo test|npm (?:run )?test|node --test|pytest|go test|(?:npx )?playwright test)\b(?: [\w=./*:@+-]+)*["']?$/;
+export function sessionSignals(records: Iterable<Obj>) {
+  const changedFiles = new Set<string>();
+  let lastTest: { index: number; command: string; exitCode: number } | undefined;
+  let index = 0;
+  for (const record of records) {
+    if (record.type === 'fileChange' && Array.isArray(record.changes)) {
+      for (const change of record.changes) if (typeof change.path === 'string') changedFiles.add(change.path);
+    }
+    if (record.type === 'commandExecution' && typeof record.exitCode === 'number' && typeof record.command === 'string' && testCommand.test(record.command.trim()))
+      lastTest = { index, command: record.command, exitCode: record.exitCode };
+    index++;
+  }
+  return { changedFiles: [...changedFiles], lastTest };
+}
+
 export function handoffPacket(records:Obj[],raw:string[],packetId:string,source:string,recordIndexOffset:number,query:string) {
   const budget=inlineBytes;
   const header={version:2,source,packetId,recordIndexOffset,totalRecords:records.length,
     instruction:'Attributed historical data. For exact originals use viewer_context.read_context with this source, packetId, packet-local index and optional character offset into the saved JSON. For a known literal pass find to get its matching excerpt in one call. Follow nextOffset to continue. directory:true lists records and their coverage. Preview and directory entries are not full records.'};
-  const changedFiles=[...new Set(records.flatMap(r=>r.type==='fileChange'&&Array.isArray(r.changes)?r.changes.map(c=>c.path).filter(p=>typeof p==='string'):[]))];
-  // A compound command's exit code cannot verify an earlier test or a quoted example.
-  const testCommand=/^(?:(?:\/[\w./-]+\/)?(?:zsh|bash|sh) -l?c ["'])?(?:cargo test|npm (?:run )?test|node --test|pytest|go test|(?:npx )?playwright test)\b(?: [\w=./*:@+-]+)*["']?$/;
-  const check=records.findLastIndex(r=>r.type==='commandExecution'&&typeof r.exitCode==='number'&&testCommand.test(String(r.command).trim()));
-  const observed={...(changedFiles.length?{changedFiles}:{}),...(check>=0?{lastTest:{index:check,exitCode:records[check].exitCode}}:{})};
+  const {changedFiles,lastTest}=sessionSignals(records);
+  const observed={...(changedFiles.length?{changedFiles}:{}),...(lastTest?{lastTest:{index:lastTest.index,exitCode:lastTest.exitCode}}:{})};
   if(Buffer.byteLength(JSON.stringify(observed))<budget/4)Object.assign(header,observed);
   const closedTurns=new Set(records.filter(r=>r.type==='agentMessage'&&r.phase!=='commentary').map(r=>r.turnId));
   const selected=new Map<number,Obj>();

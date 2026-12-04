@@ -4,7 +4,7 @@ import type { Obj } from '../shared/protocol.ts';
 import type { RuntimeId } from '../shared/runtime.ts';
 import { bytes, equal, HttpError } from './security.ts';
 
-type Service = 'watchdogs' | 'references' | 'context';
+type Service = 'watchdogs' | 'context';
 type McpSpec = {
   runtime: RuntimeId;
   token: string;

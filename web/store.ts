@@ -8,16 +8,17 @@ import type { PermissionSettings, Attachment, Catalog, Directories, Preview, Sna
 import type { Watchdog, WatchdogConfig, WatchdogRun } from '../shared/watchdogs.ts';
 import { agentParent, agentTree, latestAgentAnswer, mergeAgentHistory } from '../shared/agents.ts';
 import type { Obj } from '../shared/protocol.ts';
-import type { ConversationReference, ReferenceData, ReferencePosition } from '../shared/references.ts';
+import type { DraftReference, ReferenceInput, ReferencePosition, ThreadSearchHit, TurnReferences } from '../shared/references.ts';
+import { readDraftReferences, referencePreview, sameReferencePosition } from './references.ts';
 import { runtimeOf, runtimeName, runtimeForModel } from '../shared/runtime.ts';
 import type { RuntimeId, RuntimeState } from '../shared/runtime.ts';
 import type { FileTransfer } from '../shared/file-transfer.ts';
 
 const emptyCatalog = (): Catalog => ({ models: [], modes: [], skills: [], errors: {}, skillErrors: [] });
-type QueuedMessage = { id: string; turnId: string; text: string; attachments: Attachment[]; skills: Skill[]; references?: ConversationReference[]; forwardedAs?: string[] };
+type QueuedMessage = { id: string; turnId: string; text: string; attachments: Attachment[]; skills: Skill[]; references?: DraftReference[]; forwardedAs?: string[] };
 type UploadTask = { id: string; file: File; status: 'pending' | 'uploading' | 'failed' | 'unknown'; error: string };
-type Draft = { text: string; attachments: Attachment[]; uploads: UploadTask[]; skills: Skill[]; references: ConversationReference[]; referenceSubmission?: {id:string;signature:string}; queued: QueuedMessage[]; answers: Record<string, string[]>; desired?: Settings; dirty: boolean; catalog: Catalog; loading: boolean; extrasLoading: boolean; sending: boolean; stopping: boolean; uploading: boolean; goalSaving: boolean; switching?:Settings; uncertain: boolean; error: string; readError: string };
-type ReloadDraft = Pick<Draft, 'text' | 'attachments' | 'skills' | 'references' | 'referenceSubmission' | 'queued' | 'answers' | 'desired' | 'dirty' | 'uncertain'>;
+type Draft = { text: string; attachments: Attachment[]; uploads: UploadTask[]; skills: Skill[]; references: DraftReference[]; queued: QueuedMessage[]; answers: Record<string, string[]>; desired?: Settings; dirty: boolean; catalog: Catalog; loading: boolean; extrasLoading: boolean; sending: boolean; stopping: boolean; uploading: boolean; goalSaving: boolean; switching?:Settings; uncertain: boolean; error: string; readError: string };
+type ReloadDraft = Pick<Draft, 'text' | 'attachments' | 'skills' | 'references' | 'queued' | 'answers' | 'desired' | 'dirty' | 'uncertain'>;
 const reloadKey = 'viewer-restart-drafts-v1';
 const bankedResetKey = 'viewer-banked-reset-request';
 type BankedResetRequest = { resetId: string; requestId: string };
@@ -99,11 +100,20 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     return job.promise;
   }
 
+  function restoredQueue(data: QueuedMessage[], targetId: string) {
+    if (!Array.isArray(data)) return [];
+    return data.flatMap(q => {
+      if (!q || typeof q.text !== 'string' || !Array.isArray(q.attachments) || !Array.isArray(q.skills)) return [];
+      const references = readDraftReferences(q.references, targetId);
+      return q.text.trim() || q.attachments.length || references.length ? [{ ...q, references }] : [];
+    });
+  }
+
   function draftFor(id: string): Draft {
     if (!state.drafts[id]) {
       const desired = read<Settings | undefined>('viewer-settings:' + id, undefined);
       let text = ''; try { text = storage.getItem('viewer-draft:' + id) || ''; } catch {}
-      state.drafts[id] = { text, attachments: [], uploads: [], skills: [], references: read<ConversationReference[]>('viewer-references:' + id, []), referenceSubmission: read('viewer-reference-submission:' + id, undefined), queued: read<QueuedMessage[]>('viewer-queued:' + id, []), answers: read<Record<string, string[]>>('viewer-answers:' + id, {}), desired, dirty: !!desired, catalog: emptyCatalog(), loading: false, extrasLoading: false, sending: false, stopping: false, uploading: false, goalSaving: false, uncertain: false, error: '', readError: '' };
+      state.drafts[id] = { text, attachments: [], uploads: [], skills: [], references: readDraftReferences(read('viewer-references:' + id, []), id), queued: restoredQueue(read('viewer-queued:' + id, []), id), answers: read<Record<string, string[]>>('viewer-answers:' + id, {}), desired, dirty: !!desired, catalog: emptyCatalog(), loading: false, extrasLoading: false, sending: false, stopping: false, uploading: false, goalSaving: false, uncertain: false, error: '', readError: '' };
     }
     return state.drafts[id];
   }
@@ -112,7 +122,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     const saved = viewerWindow().sessionStorage.getItem(restartDraftKey);
     if (saved) {
       const drafts = JSON.parse(saved) as Record<string, ReloadDraft>;
-      for (const [id, draft] of Object.entries(drafts)) Object.assign(draftFor(id), draft);
+      for (const [id, { text, attachments, skills, references, queued, answers, desired, dirty, uncertain }] of Object.entries(drafts)) {
+        Object.assign(draftFor(id), { text, attachments, skills, references: readDraftReferences(references, id),
+          queued: restoredQueue(queued, id), answers, desired, dirty, uncertain } satisfies ReloadDraft);
+      }
       viewerWindow().sessionStorage.removeItem(restartDraftKey);
       pageRestored = true;
     }
@@ -170,6 +183,10 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (id) draftFor(id).error = message(e); else state.error = message(e);
   }
   function toast(text: string) { if (!alive) return; state.toast = text; clearTimeout(toastTimer); toastTimer = setTimeout(() => { state.toast = ''; }, 2500); }
+  function saveReferences(id: string, references: DraftReference[]) {
+    try { storage.setItem('viewer-references:' + id, JSON.stringify(references)); }
+    catch { toast('会话引用未保存到本地，刷新后可能丢失'); }
+  }
   function begin(scope: string) {
     reads.get(scope)?.abort();
     const controller = new AbortController(), generation = connectionGeneration;
@@ -507,6 +524,13 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   function apply(n: Update, scope?: string) {
     const id = scope || (typeof n.params.threadId === 'string' ? n.params.threadId : undefined);
     if (id && (archived.has(id) || (n.seq !== undefined && n.seq <= (snapshots.get(id) ?? -1)))) return;
+    if (n.method === 'viewer/referencesChanged') {
+      if (id && state.entities[id] && Array.isArray(n.params.turnReferences)) {
+        state.entities[id].turnReferences = n.params.turnReferences as TurnReferences[];
+        state.revisions[id] = (state.revisions[id] || 0) + 1;
+      }
+      return;
+    }
     if (id && n.method === 'turn/started') agentHydrated.delete(id);
     if ((n.method === 'viewer/hybridChanged'||n.method==='viewer/hybridMetadata') && id && n.params.thread) {
       const thread=n.params.thread as Thread;
@@ -514,7 +538,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       const oldChoice=state.entities[id]?.nextSettings;
       const previous=state.entities[id];
       state.entities[id]=n.method==='viewer/hybridMetadata'&&previous
-        ? {...thread,turns:previous.turns,references:previous.references,referenceMessages:previous.referenceMessages,autoReviewFailure:previous.autoReviewFailure}
+        ? {...thread,turns:previous.turns,turnReferences:previous.turnReferences,autoReviewFailure:previous.autoReviewFailure}
         : thread;
       if(JSON.stringify(thread.nextSettings)!==JSON.stringify(oldChoice)){
         const d=draftFor(id);d.desired=thread.nextSettings||thread.settings;d.dirty=false;save('viewer-settings:'+id,undefined);
@@ -684,7 +708,6 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (n.method === 'skills/changed') { void loadControls(); return; }
     if (n.method === 'viewer/usageChanged') { void loadUsage(true); return; }
     if (n.method === 'viewer/watchdogsChanged') {void loadWatchdogs(true);return;}
-    if (n.method === 'viewer/referencesChanged' && typeof n.params.threadId==='string') {void loadReferences(n.params.threadId);return;}
     if (n.method === 'viewer/subagentsChanged') {
       if (!n.params.threadId || n.params.threadId === state.currentId) {
         void loadSubagents(true);
@@ -849,6 +872,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     d.uploads = d.uploads.filter(item => item.id !== id);
     d.uploading = d.uploads.some(item => item.status === 'pending' || item.status === 'uploading');
   }
+  const referenceInputs = (refs: DraftReference[] = []): ReferenceInput[] => refs.map(({ kind, sourceThreadId, selected }) =>
+    ({ kind, sourceThreadId, ...(selected?.length ? { selected } : {}) }));
   async function send(action: 'steer' | 'interrupt' = 'steer', questionId?: string): Promise<boolean> {
     if (!alive || !canSend.value) return false;
     const id = state.currentId, d = draftFor(id), generation = connectionGeneration;
@@ -858,32 +883,28 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       if (question.questions!.some((_, i) => !d.answers[questionId]?.[i]?.trim())) return false;
     }
     const flushQueued = !question && (!active.value || action === 'interrupt');
-    const queued = flushQueued ? d.queued.map(q => ({ ...q, attachments: q.attachments.map(a => a.id), skills: q.skills.map(s => s.path), ...(q.references?.length?{references:q.references.map(r=>r.id)}:{}) })) : [];
+    const queued = flushQueued ? d.queued.map(({ references, ...q }) => ({
+      ...q, attachments: q.attachments.map(a => a.id), skills: q.skills.map(s => s.path),
+      ...(references?.length ? { references: referenceInputs(references) } : {}),
+    })) : [];
     const delivery = queued.length ? 'flush' : active.value ? action : 'start', expectedTurnId = activeTurn.value?.id;
     const text = question ? questionPrefix(question) + question.questions!.map((_, i) => `${i + 1}. ${d.answers[question.id]![i]!.trim()}`).join('\n') : d.text;
     const desired = d.desired, attachments = question ? [] : d.attachments.map(a => a.id), skills = question ? [] : d.skills.map(s => s.path);
     const queuedAttachments = question ? [] : d.attachments.slice(), queuedSkills = question ? [] : d.skills.slice();
-    const sentReferences=question?[]:d.references.slice();
-    const hasReferences=sentReferences.length>0 || queued.some(q=>q.references?.length);
-    const durable=hasReferences;
-    if(hasReferences && (!d.catalog.capabilities?.references?.snapshot || [...sentReferences,...d.queued.flatMap(q=>q.references || [])].some(r=>r.kind==='session') && !d.catalog.capabilities?.references?.session)) {report('当前后端不支持这些引用；草稿已保留，请重新加载配置',id);return false;}
+    const sentReferences = question ? [] : d.references.slice();
+    const hasReferences = sentReferences.length > 0 || queued.some(q => q.references?.length);
     if (!text.trim() && !attachments.length && !queued.length && !sentReferences.length) return false;
     markVisited(id);
     markRead(id);
-    let batchId: string | undefined = queued.length ? crypto.randomUUID() : undefined;
+    const batchId = queued.length ? crypto.randomUUID() : undefined;
     d.sending = true; d.error = ''; state.error = '';
     try {
       const settings = delivery !== 'steer' && d.catalog.models.length && d.catalog.modes.length ? desired : undefined;
-      const signature=JSON.stringify({text,attachments,skills,references:sentReferences.map(r=>r.id),queued:queued.map(({forwardedAs,...q})=>q),delivery,settings});
-      if(durable) {
-        if(d.referenceSubmission?.signature!==signature)d.referenceSubmission={id:crypto.randomUUID(),signature};
-        storage.setItem('viewer-reference-submission:'+id,JSON.stringify(d.referenceSubmission));
-        if(queued.length)batchId=d.referenceSubmission!.id;
-      }
       if(batchId){for(const q of d.queued)q.forwardedAs=[...new Set([...q.forwardedAs || [],batchId])];save('viewer-queued:'+id,d.queued);}
-      const result = await client.request<{ turn?: Turn; messageId?: string; turnId?: string; handledQueuedIds?: string[]; goalWarning?: string; operation?: {state:string} }>(
+      const result = await client.request<{ turn?: Turn; messageId?: string; turnId?: string; handledQueuedIds?: string[]; goalWarning?: string; referenceWarning?: string; operation?: {state:string} }>(
         `/threads/${encodeURIComponent(id)}/turns`,
-        { text, attachments, delivery, expectedTurnId, settings, skills, ...(hasReferences?{references:sentReferences.map(r=>r.id)}:{}), ...(durable?{clientMessageId:d.referenceSubmission!.id}:{}), ...(queued.length ? { queued, batchId } : {}) },
+        { text, attachments, delivery, expectedTurnId, settings, skills, ...(sentReferences.length ? { references: referenceInputs(sentReferences) } : {}),
+          ...(hasReferences ? { clientMessageId: batchId ?? crypto.randomUUID() } : {}), ...(queued.length ? { queued, batchId } : {}) },
       );
       if (!alive || generation !== connectionGeneration) return false;
       if(result.operation?.state==='unknown'){await openThread(id);throw new Error('上次提交结果未知，未重发；请核对记录');}
@@ -901,11 +922,15 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       if (delivery !== 'steer' && (delivery !== 'flush' || result.turn) && d.desired === desired) { d.dirty = false; save('viewer-settings:' + id, undefined); }
       if (!question && d.text === text) { d.text = ''; try { storage.setItem('viewer-draft:' + id, ''); } catch {} }
       d.attachments = d.attachments.filter(a => !attachments.includes(a.id)); d.skills = d.skills.filter(s => !skills.includes(s.path));
-      d.references=d.references.filter(r=>!sentReferences.some(s=>s.id===r.id));save('viewer-references:'+id,d.references);
-      if(durable){d.referenceSubmission=undefined;save('viewer-reference-submission:'+id,undefined);}
+      if (sentReferences.length) {
+        const sentIds = new Set(sentReferences.map(r => r.id));
+        d.references = d.references.filter(r => !sentIds.has(r.id));
+        saveReferences(id, d.references);
+      }
       if (delivery === 'steer') toast('已排队追加，当前后端将在下次接收输入时处理');
       await openThread(id);
-      if (result.goalWarning) report(result.goalWarning, id);
+      const warnings = [result.goalWarning, result.referenceWarning].filter(Boolean);
+      if (warnings.length) report(warnings.join(' · '), id);
       return true;
     } catch (e) { if (generation === connectionGeneration) { if (uncertainOutcome(e)) d.uncertain = true; report(e, id); } }
     finally { if (alive && generation === connectionGeneration) d.sending = false; }
@@ -973,8 +998,8 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
   }
   function stashDrafts() {
     if (Object.values(state.drafts).some(d => d.uploads.length)) throw new Error('请先完成或移除待处理附件，再刷新页面');
-    const drafts = Object.fromEntries(Object.entries(state.drafts).map(([id, { text, attachments, skills, references, referenceSubmission, queued, answers, desired, dirty, uncertain }]) =>
-      [id, { text, attachments, skills, references, referenceSubmission, queued, answers, desired, dirty, uncertain } satisfies ReloadDraft]));
+    const drafts = Object.fromEntries(Object.entries(state.drafts).map(([id, { text, attachments, skills, references, queued, answers, desired, dirty, uncertain }]) =>
+      [id, { text, attachments, skills, references, queued, answers, desired, dirty, uncertain } satisfies ReloadDraft]));
     viewerWindow().sessionStorage.setItem(restartDraftKey, JSON.stringify(drafts));
   }
   async function setSkillEnabled(id: string, skill: Skill, enabled: boolean) {
@@ -1034,23 +1059,50 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     return true;
   }
   function dispose() { if (!alive) return; invalidate(); alive = false; client.dispose(); for (const item of uploadQueue.splice(0)) item.resolve(); clearTimeout(toastTimer); clearTimeout(restartTimer); clearInterval(usageTimer); clearInterval(agentTimer); if (typeof document !== 'undefined') viewerDocument().removeEventListener('visibilitychange', refreshUsage); storageWindow?.removeEventListener('storage', syncStorage); storageWindow = undefined; }
-  async function loadReferences(id=state.currentId) {
-    if(!alive || !state.entities[id])return;
-    return refresh('references:'+id,async()=>{
-      const generation=connectionGeneration;
-      try {const data=await client.request<ReferenceData>(`/threads/${encodeURIComponent(id)}/references`);if(alive && generation===connectionGeneration && state.entities[id])Object.assign(state.entities[id],data);}
-      catch(e){if(alive && generation===connectionGeneration)report(e,id);}
-    },true);
+  async function searchThreads(query: string, cwd?: string, limit = 20) {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    if (cwd) params.set('cwd', cwd);
+    return client.request<{ data: ThreadSearchHit[]; partial?: boolean; warning?: string }>('/threads/search?' + params);
   }
-  async function attachReference(reference:ConversationReference) {
-    const id=reference.targetThreadId,d=draftFor(id);
-    if(d.references.length>=10)throw new Error('每条消息最多 10 个引用');
-    if(!d.references.some(r=>r.id===reference.id))d.references.push(reference);
-    save('viewer-references:'+id,d.references);
-    await selectThread(id);
+  function attachSessionReference(targetId: string, source: Pick<ThreadSearchHit, 'id' | 'title' | 'cwd' | 'runtimeId'>) {
+    if (!alive || !targetId || targetId === source.id || archived.has(targetId)) return false;
+    const d = draftFor(targetId);
+    if (d.references.some(r => r.kind === 'session' && r.sourceThreadId === source.id)) return false;
+    d.references.push({ id: crypto.randomUUID(), kind: 'session', sourceThreadId: source.id, title: source.title, cwd: source.cwd, runtimeId: source.runtimeId });
+    saveReferences(targetId, d.references);
+    return true;
   }
-  function removeReference(refId:string) {const d=draft.value;if(!d)return;d.references=d.references.filter(r=>r.id!==refId);save('viewer-references:'+state.currentId,d.references);}
-  async function revokeReference(refId:string) {await client.request(`/threads/${encodeURIComponent(state.currentId)}/references/${encodeURIComponent(refId)}`,{action:'revoke'});await loadReferences();}
+  function attachExcerptReference(targetId: string, reference: Omit<DraftReference, 'id'>) {
+    if (!alive || !targetId || targetId === reference.sourceThreadId || archived.has(targetId) || reference.kind !== 'excerpt' || !reference.selected?.length) return false;
+    const d = draftFor(targetId);
+    const positionKeys = (positions: ReferencePosition[]) => new Set(positions.map(({turnId, itemId}) => JSON.stringify([turnId, itemId])));
+    const keys = positionKeys(reference.selected);
+    if (d.references.some(r => {
+      if (r.kind !== 'excerpt' || r.sourceThreadId !== reference.sourceThreadId || !r.selected) return false;
+      const existing = positionKeys(r.selected);
+      return existing.size === keys.size && [...existing].every(key => keys.has(key));
+    })) return false;
+    const entries = reference.entries?.map(entry => ({...entry, text: referencePreview(entry.text)}));
+    d.references.push({ ...reference, entries, id: crypto.randomUUID() });
+    saveReferences(targetId, d.references);
+    return true;
+  }
+  function removeReference(refId: string) {
+    const d = draft.value;
+    if (!d?.references.some(r => r.id === refId)) return;
+    d.references = d.references.filter(r => r.id !== refId);
+    saveReferences(state.currentId, d.references);
+  }
+  function removeReferenceEntry(refId: string, position: ReferencePosition) {
+    const reference = draft.value?.references.find(r => r.id === refId);
+    if (reference?.kind !== 'excerpt') return;
+    const selected = reference.selected?.filter(p => !sameReferencePosition(p, position));
+    if (selected?.length === reference.selected?.length) return;
+    if (!selected?.length) return removeReference(refId);
+    reference.selected = selected;
+    reference.entries = reference.entries?.filter(p => !sameReferencePosition(p, position));
+    saveReferences(state.currentId, draft.value!.references);
+  }
   async function referenceTarget(cwd:string) {
     const {thread}=await client.request<Snapshot>('/threads',{cwd});state.entities[thread.id]=thread;if(!state.ids.includes(thread.id))state.ids.unshift(thread.id);return thread.id;
   }
@@ -1082,11 +1134,11 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
       try {return await client.request<PermissionSettings>(`/threads/${encodeURIComponent(id)}/permissions`,typeof patch==='string'||patch===null?{mode:patch}:patch,undefined,'PUT');}
       finally {state.permissionSaving='';}
     },
-    async recoverExecution(evidence?:string,outcome?:'completed'|'cancelled'|'failed',goalDelivery?:'received'|'missing'){const id=state.currentId;await client.request(`/threads/${encodeURIComponent(id)}/recover`,{acknowledge:true,evidence,outcome,goalDelivery});draftFor(id).referenceSubmission=undefined;save('viewer-reference-submission:'+id,undefined);await openThread(id);},
+    async recoverExecution(evidence?:string,outcome?:'completed'|'cancelled'|'failed',goalDelivery?:'received'|'missing'){const id=state.currentId;await client.request(`/threads/${encodeURIComponent(id)}/recover`,{acknowledge:true,evidence,outcome,goalDelivery});await openThread(id);},
     async reloadSession(){await openThread(state.currentId);await loadControls();},
     async loadRuntimes(){try{const result=await client.request<{data:RuntimeState[]}>('/runtimes');if(alive)state.runtimes=result.data;}catch{/* Old backends retain Codex creation. */}},
-    attachReference, removeReference, revokeReference, loadReferences, referenceTarget, jumpToReference,
-    createReference: (target:string,sourceThreadId:string,kind:'snapshot'|'session',selected?:ReferencePosition[])=>client.request<{reference:ConversationReference}>(`/threads/${encodeURIComponent(target)}/references`,{sourceThreadId,kind,selected}),
+    searchThreads, attachSessionReference, attachExcerptReference, removeReference, removeReferenceEntry, referenceTarget, jumpToReference,
+    isSending: (id: string) => !!state.drafts[id]?.sending,
     state: readonly(state), current: computed(() => current.value && readonly(current.value)), draft: computed(() => draft.value && readonly(draft.value)),
     threads: computed(() => readonly(threads.value)), approvals: computed(() => readonly(approvals.value)), active, canSend, contextBlocked,
     start, dispose, receive, archiveThread, selectThread, loadThreads, loadControls, loadUsage, resetUsage, claimBankedReset, resync, report, toast, setText, setAnswer, questionResponse, setSettings, selectModel, modelPreset, saveGoal, refreshGoal: () => openThread(state.currentId), toggleSkill, removeAttachment, addFiles, retryUpload, removeUpload, send, dismissQueued, reply, setSkillEnabled, createThread, rename,

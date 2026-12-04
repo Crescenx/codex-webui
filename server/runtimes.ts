@@ -182,7 +182,7 @@ export class RuntimeServers extends AppServer {
     return result;
   }
   private async routed(method:string,params:Obj,runtime:RuntimeId):Promise<Obj>{
-    const client=this.client(runtime),p={...params};delete p.runtimeId;
+    const client=this.client(runtime),p={...params};delete p.runtimeId;delete p.viewerIncludePeerChildren;
     if(runtime==='antigravity'){
       for(const key of ['threadId','ancestorThreadId'])if(key in p)p[key]=bareThread(p[key]);
       if('model' in p)p.model=bareModel(p.model);
@@ -201,7 +201,7 @@ export class RuntimeServers extends AppServer {
           else this.peers.event(runtime,{method:'thread/archived',params:{threadId:p.threadId}});
         }
       }
-      if(method==='thread/list' && !p.ancestorThreadId && this.peers?.isChild) {
+      if(method==='thread/list' && !p.ancestorThreadId && params.viewerIncludePeerChildren!==true && this.peers?.isChild) {
         const keep=(rows:unknown[])=>rows.filter(raw=>!this.peers!.isChild!(runtime,String(bareThread(object(raw).id))));
         let filtered=keep(result.data as unknown[]||[]);
         let nextCursor=result.nextCursor;

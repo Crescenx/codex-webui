@@ -43,7 +43,7 @@ defineExpose({preparePrompt});
 <div class="vault-assistant-shell">
 <div v-if="store.state.error||draft?.error||draft?.readError||error" role="alert" class="va-error">{{store.state.error||draft?.error||draft?.readError||error}}</div>
 <div class="va-workspace">
-<Sidebar embedded flat :cwd="host.binding.root" v-show="!sidebarCollapsed" :title="host.binding.name" :busy="preparing" @new="folder?.show(host.binding.root, true)" @collapse="sidebarCollapsed=true" @find="conversation?.openSearch()" @rename="name?.show($event)"><button type="button" class="quiet va-save" @click="saveDiscussion">保存讨论</button></Sidebar>
+<Sidebar embedded flat :cwd="host.binding.root" v-show="!sidebarCollapsed" :title="host.binding.name" :busy="preparing" @new="folder?.show(host.binding.root)" @collapse="sidebarCollapsed=true" @find="conversation?.openSearch()" @rename="name?.show($event)"><button type="button" class="quiet va-save" @click="saveDiscussion">保存讨论</button></Sidebar>
 <main class="va-main"><header class="va-header">
  <button v-if="sidebarCollapsed" type="button" class="quiet va-sidebar-toggle" aria-label="展开会话侧栏" @click="sidebarCollapsed=false"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.5" y="3" width="15" height="14" rx="2"/><path d="M7.5 3v14"/></svg>会话</button>
  <strong :title="current?threadTitle(current):'Vault Assistant'">{{current?threadTitle(current):'Vault Assistant'}}</strong>

@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Obj, Thread, Turn } from '../shared/protocol.ts';
-import { referenceTools } from '../server/references-mcp.ts';
+import { contextTools } from '../server/context-mcp.ts';
 export const answer = '你好 **world**，公式 $\\frac{1}{2}$。\n\n[OpenAI](https://openai.com)\n\n```ts\nconst x = 1;\n\n\nconsole.log(x);\n```\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n目前最值得正式追查的是：**错误的成功判定是否进入论文统计、交易表是否被当作真实数据、人工提供的关键推导是否充分披露。**现阶段没有结论。\n\n[调用方](sample.py:2)';
 const archived=new Set<string>();
 const threads = new Map<string, Thread>(); let next = 0;
@@ -56,9 +56,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if (m.method === 'account/read') return reply({ account: { type:'chatgpt', planType:'pro' } });
   if (m.method === 'config/read') return reply({ config: { model:'mock', model_provider:'openai', approvals_reviewer:'auto_review', ...(process.env.VIEWER_FAKE_SERVICE_TIER ? {service_tier:process.env.VIEWER_FAKE_SERVICE_TIER} : {}) } });
-  if (['mock/context', 'mock/references'].includes(m.method) || (m.method === 'mcpServer/tool/call' && p.server === 'viewer_references')) {
-    const context = m.method === 'mock/context';
-    void viewerTool(context ? 'context' : 'references', context ? 'VIEWER_CONTEXT_TOKEN' : 'VIEWER_REFERENCES_TOKEN', {
+  if (m.method === 'mock/context' || (m.method === 'mcpServer/tool/call' && p.server === 'viewer_context')) {
+    void viewerTool('context', 'VIEWER_CONTEXT_TOKEN', {
       name: p.tool || p.name, arguments: p.arguments, _meta: p.noIdentity ? {} : { threadId: p.threadId },
     }).then(result => {
       if (m.method === 'mcpServer/tool/call') return reply(result);
@@ -67,7 +66,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     }).catch(error => send({ id: m.id, error: { message: error.message } }));
     return;
   }
-  if (m.method === 'mcpServerStatus/list')return reply({data:process.env.VIEWER_FAKE_NO_REFERENCES?[]:[{name:'viewer_references',tools:Object.fromEntries(referenceTools.map(t=>[t.name,t]))}],nextCursor:null});
+  if (m.method === 'mcpServerStatus/list')return reply({data:[{name:'viewer_context',tools:Object.fromEntries(contextTools.map(t=>[t.name,t]))}],nextCursor:null});
   if (m.method === 'account/rateLimits/read') return reply({ rateLimits: { limitId: 'codex', secondary: { usedPercent: 27, windowDurationMins: 10080, resetsAt: 1900000000 } }, rateLimitResetCredits: { availableCount: 2, credits: [] } });
   if (m.method === 'model/respond') return send({ id: m.id, error: { code: -32601, message: 'Method not found' } });
   if(m.method==='model/list')return reply({data:(process.env.VIEWER_FAKE_MODELS||'mock,mock-fast').split(',').map(model=>({model,displayName:model,supportsExperimentalContext:model==='mock',defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'}],serviceTiers:model==='mock'?[{id:'priority',name:'Fast',description:'2x speed, increased usage'}]:[],defaultServiceTier:null})),nextCursor:null});
@@ -80,7 +79,9 @@ createInterface({ input: process.stdin }).on('line', line => {
       while (parent && !seen.has(parent)) { if (parent === p.ancestorThreadId) return true; seen.add(parent); parent = threads.get(parent)?.parentThreadId; }
       return false;
     };
-    return reply({ data: [...threads.values()].filter(t => !archived.has(t.id) && (!p.ancestorThreadId || descendant(t)) && (!p.sourceKinds || p.sourceKinds.includes(t.parentThreadId ? 'subAgentThreadSpawn' : 'appServer'))), nextCursor: null });
+    const list = [...threads.values()].filter(t => !ephemeral.has(t.id) && !archived.has(t.id) && (!p.ancestorThreadId || descendant(t)) && (!p.sourceKinds || p.sourceKinds.includes(t.parentThreadId ? 'subAgentThreadSpawn' : 'appServer')));
+    const offset = Number(p.cursor ?? 0), limit = Number(process.env.VIEWER_FAKE_PAGE_SIZE ?? p.limit ?? 50);
+    return reply({data: list.slice(offset, offset + limit).map(({turns, ...t}) => t), nextCursor: offset + limit < list.length ? String(offset + limit) : null});
   }
   if(m.method==='thread/archive'){archived.add(p.threadId);notice('thread/archived',{threadId:p.threadId});return reply({});}
   if(m.method==='thread/unsubscribe'||m.method==='thread/unload')return reply({});
@@ -163,6 +164,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (m.method === 'turn/steer' && t) {
     const turn = t.turns?.findLast(v => v.status === 'inProgress');
     if (!turn || turn.id !== p.expectedTurnId) return send({id:m.id,error:{message:'Active turn changed'}});
+    if (p.additionalContext) {
+      const recorded = turn as Turn & { steeredContext?: {messageId: string; additionalContext: Obj}[] };
+      (recorded.steeredContext ??= []).push({messageId: p.clientUserMessageId, additionalContext: p.additionalContext});
+    }
     const item = {id:'steer-'+ ++next,clientId:p.clientUserMessageId || null,type:'userMessage',content:p.input};
     if (waiting.has('tool-'+turn.id)) queued.set(turn.id,[...queued.get(turn.id)||[],item]);
     else {turn.items.push(item);notice('item/started',{threadId:t.id,turnId:turn.id,item});notice('item/completed',{threadId:t.id,turnId:turn.id,item});}
@@ -224,6 +229,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     if(p.serviceTier!==undefined)t.settings={...t.settings!,serviceTier:p.serviceTier};
     if(process.env.VIEWER_FAKE_SILENT_TURN_SETTINGS!=='1')notice('thread/settings/updated',{threadId:t.id,threadSettings:{...t.settings,approvalsReviewer:t.approvalsReviewer,collaborationMode:p.collaborationMode||{mode:t.settings?.mode}}});
     const turn: Turn = { id: 'turn-' + ++next, status: 'inProgress', items: [p.toolOutput?{id:'result-'+next,type:'functionCallOutput',...p.toolOutput}:{ id: reordered?'user':'user-' + next, clientId:p.clientUserMessageId || null, type: 'userMessage', content: p.input }] };
+    if (p.additionalContext) Object.assign(turn, {additionalContext:p.additionalContext});
     t.turns!.push(turn); t.status = { type: 'active' };
     t.tokenUsage = { last: { totalTokens: 25000 }, modelContextWindow: 100000 };
     notice('thread/tokenUsage/updated', { threadId: t.id, turnId: turn.id, tokenUsage: { ...t.tokenUsage, total: { totalTokens: 500000 } } });

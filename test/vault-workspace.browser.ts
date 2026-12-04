@@ -5,7 +5,7 @@ import path from 'node:path';
 import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
 
-test('Obsidian and web share references with folder-scoped selection and new target creation',async({page,browser})=>{
+test('Obsidian and web share cross-project references and create a new target on confirmation',async({page,browser})=>{
  const dir=await mkdtemp('/tmp/vault-workspace-'),vault=dir+'/notes',project=dir+'/project';await mkdir(vault);await mkdir(project);
  const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
  const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
@@ -31,31 +31,33 @@ test('Obsidian and web share references with folder-scoped selection and new tar
   await expect(page.locator(`#threads [data-thread-id="${source}"]`)).toHaveCount(1);
   await expect(page.locator(`#threads [data-thread-id="${target}"]`)).toHaveCount(0);
   await expect(page.locator('#restart-backend')).toHaveCount(0);
-  await page.getByRole('button',{name:'引用此 Session 到…',exact:true}).click();
-  const dialog=page.locator('.reference-dialog[open]');
-  await expect(dialog.getByLabel('目标会话')).toBeDisabled();
-  await dialog.getByLabel('目标文件夹').selectOption(project);await dialog.getByLabel('目标会话').selectOption(target);
-  await expect(dialog.getByLabel('目标会话').locator('option',{hasText:'开发任务'})).toHaveText('开发任务');
-  await dialog.getByLabel('目标文件夹').selectOption(vault);
-  await expect(dialog.getByLabel('目标会话')).toHaveValue('');
-  await expect(dialog.getByLabel('目标会话').locator(`option[value="${target}"]`)).toHaveCount(0);
-  await dialog.getByLabel('目标文件夹').selectOption(project);await dialog.getByLabel('目标会话').selectOption(target);await dialog.getByRole('button',{name:'预览',exact:true}).click();await dialog.getByRole('button',{name:'加入目标草稿'}).click();
+  await page.getByRole('button',{name:'引用此会话到…',exact:true}).click();
+  const dialog=page.locator('.session-picker[open]');
+  await expect(dialog.getByLabel('文件夹',{exact:true})).toHaveCount(0);
+  await dialog.getByRole('searchbox').fill('开发任务');
+  await dialog.getByRole('button',{name:/开发任务/}).click();
   await expect(page.locator('.va-header')).toContainText(project);await expect(page.locator('.draft-references')).toContainText('论文讨论');
   await expect(page.locator(`#threads [data-thread-id="${target}"]`)).toHaveCount(0);
-  await page.locator('#prompt').fill('请按引用的想法实现实验');await page.locator('#send').click();await expect(page.locator('.session-grants')).toContainText('已授权 Session');
+  await page.locator('#prompt').fill('请按引用的想法实现实验');await page.locator('#send').click();await expect(page.locator('.turn-references')).toContainText('论文讨论');
   await expect(page.locator('#send')).toBeEnabled();
   const webContext=await browser.newContext({viewport:{width:1600,height:1000}});
   try{
    const web=await webContext.newPage();await web.goto(app.launchUrl);await web.goto(app.origin+'/#'+target);
-   await expect(web.locator('.session-grants')).toContainText('已授权 Session');
    await expect(web.locator('#conversation .conversation-reference')).toContainText('论文讨论');
-   await web.getByRole('button',{name:'引用此 Session 到…',exact:true}).click();
-   const webDialog=web.locator('.reference-dialog[open]');await webDialog.getByLabel('目标文件夹').selectOption(vault);
-   await webDialog.getByLabel('目标会话').selectOption('__new__');await webDialog.getByRole('button',{name:'预览',exact:true}).click();await webDialog.getByRole('button',{name:'加入目标草稿'}).click();
+   const writes:string[]=[];
+   web.on('request',request=>{if(request.method()==='POST' && new URL(request.url()).pathname==='/api/threads')writes.push(request.url());});
+   const forward=web.getByRole('button',{name:'引用此会话到…',exact:true}),webDialog=web.locator('.session-picker[open]');
+   await forward.click();await webDialog.getByRole('button',{name:'＋ 新建对话',exact:true}).click();await webDialog.getByLabel('文件夹',{exact:true}).selectOption(vault);
+   expect(writes).toHaveLength(0);
+   await webDialog.getByRole('button',{name:'关闭',exact:true}).click();expect(writes).toHaveLength(0);
+   await forward.click();await webDialog.getByRole('button',{name:'＋ 新建对话',exact:true}).click();
+   await webDialog.getByLabel('文件夹',{exact:true}).selectOption(vault);
+   await webDialog.getByRole('button',{name:'创建并添加引用',exact:true}).click();
+   await expect(web.locator('.draft-references')).toContainText('开发任务');expect(writes).toHaveLength(1);
    const newId=new URL(web.url()).hash.slice(1);
    const created=await(await web.request.get(app.origin+'/api/threads/'+newId)).json();
    expect(created.thread.cwd).toBe(vault);expect(created.thread.turns).toHaveLength(0);
-   await web.locator('#prompt').fill('把开发方案带回笔记');await web.locator('#send').click();await expect(web.locator('.session-grants')).toContainText('已授权 Session');
+   await web.locator('#prompt').fill('把开发方案带回笔记');await web.locator('#send').click();await expect(web.locator('.turn-references')).toContainText('开发任务');
    await page.evaluate(async id=>{const root=document.querySelector('.vault-assistant-shell') as any;await root.__vueParentComponent.props.store.selectThread(id);},newId);
    await expect(page.locator('.va-header')).toContainText(vault);await expect(page.locator('#conversation .conversation-reference')).toContainText('开发任务');
   }finally{await webContext.close();}

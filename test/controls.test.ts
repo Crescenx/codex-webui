@@ -45,7 +45,7 @@ test('settings bypass blocked skills and MCP, share cached reads, and support ex
     const call=adapter.call.bind(adapter),calls:{method:string;params:Obj}[]=[];
     t.mock.method(adapter,'call',async(method:string,params:Obj={})=>{
       calls.push({method,params});
-      if(method==='skills/list'||method==='mcpServerStatus/list')await blocked;
+      if(method==='skills/list')await blocked;
       return call(method,params);
     });
     const url='/controls?threadId='+thread.id;
@@ -59,7 +59,8 @@ test('settings bypass blocked skills and MCP, share cached reads, and support ex
     await request(url+'&section=settings&refresh=true');
     assert.equal(calls.filter(c=>c.method==='model/list').length,2);
     release();const extra=await extras;
-    assert.equal(extra.skills.length,1);assert.equal(extra.capabilities.references.session,true);
+    assert.equal(extra.skills.length,1);assert.equal(extra.capabilities.references,undefined);
+    assert.equal(calls.some(c=>c.method==='mcpServerStatus/list'||c.method==='mcpServer/tool/call'),false);
     assert.equal(calls.find(c=>c.method==='skills/list')!.params.forceReload,false);
     await request(url+'&section=extras&refresh=true');
     assert.equal(calls.filter(c=>c.method==='skills/list').at(-1)!.params.forceReload,true);

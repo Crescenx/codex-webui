@@ -39,8 +39,7 @@
 .va-interaction .composer-actions{gap:6px 8px;padding:6px 10px 10px}
 .va-interaction #hint{flex:1 1 140px;min-width:0;font-size:11px;line-height:1.5}
 .va-interaction #send{padding:7px 16px;min-height:34px;color:var(--text-on-accent)}
-.va-interaction .draft-references,.va-interaction .session-grants{flex:0 1 auto;min-height:0;max-height:160px;overflow:auto}
-.va-interaction .draft-references:empty{display:none}
+.va-interaction .draft-references{flex:0 1 auto;min-height:0;max-height:160px;overflow:auto}
 .va-empty{margin:auto;max-width:650px;padding:40px;line-height:1.8;font-family:var(--font-serif)}
 .va-error{flex:0 0 auto;max-height:100px;overflow:auto;padding:10px 20px;color:var(--status-failed);background:color-mix(in srgb,var(--status-failed) 8%,var(--bg-app))}
 

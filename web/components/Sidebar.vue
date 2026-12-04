@@ -112,6 +112,11 @@ watch([scope, query], async ([root, search], [oldRoot, oldSearch]) => {
   await nextTick();
   if (nav.value) nav.value.scrollTop = positions.get(root + ':' + !!search) || 0;
 });
+function referenceToCurrent(t: (typeof threads.value)[number]) {
+  if (store.attachSessionReference(store.state.currentId, { id: t.id, title: threadTitle(t), cwd: t.cwd, runtimeId: t.runtimeId })) {
+    store.toast('已添加到当前草稿引用');
+  }
+}
 function rowLabel(g: (typeof groups.value)[number], t: (typeof threads.value)[number]) { return `${threadTitle(t)} · ${g.owner.status(t)[1]} · ${g.hostName ? g.hostName + ' · ' : ''}${t.cwd}`; }
 onMounted(() => {
   observer = new IntersectionObserver(checkOuter, { root: nav.value, rootMargin: '80px' });
@@ -148,7 +153,10 @@ async function notifications() { if ('Notification' in window) store.toast(await
         <div v-show="flat || scope || g.members.length <= 6 || !g.owner.state.collapsed[g.root] || query || g.members.some(t => g.owner === store && t.id === store.state.currentId)" class="project-sessions" :aria-label="`${g.root.split('/').at(-1)} 的会话`">
           <div v-for="t in sessions(g)" :key="t.id" class="thread-row"><button class="thread" :data-thread-id="t.id" :class="{ selected: g.owner === store && t.id === store.state.currentId }" :aria-current="g.owner === store && t.id === store.state.currentId ? 'page' : undefined" :title="rowLabel(g, t)" :aria-label="rowLabel(g, t)" :disabled="busy" @click="select(g.hostId, t.id)">
             <strong>{{ threadTitle(t) }}</strong><span class="thread-state" :class="g.owner.status(t)[0]" aria-hidden="true">{{ { attention: '◆', running: '▶', failed: '▲', unread: '●', idle: '' }[g.owner.status(t)[0]] }}</span>
-          </button><div class="thread-actions"><button type="button" class="quiet" :disabled="busy" :aria-label="'重命名 '+threadTitle(t)" title="重命名会话" @click="rename(g.hostId, t.id)">✎</button><button type="button" class="quiet" :disabled="busy" :aria-label="'删除 '+threadTitle(t)" title="删除会话" @click="deletion?.show(t.id, g.owner)">×</button></div></div>
+          </button><div class="thread-actions">
+            <button v-if="store.current.value && g.owner === store && t.id !== store.state.currentId" type="button" class="quiet thread-reference"
+              :disabled="busy" aria-label="引用到当前对话" title="引用到当前对话" @click="referenceToCurrent(t)">@</button>
+            <button type="button" class="quiet" :disabled="busy" :aria-label="'重命名 '+threadTitle(t)" title="重命名会话" @click="rename(g.hostId, t.id)">✎</button><button type="button" class="quiet" :disabled="busy" :aria-label="'删除 '+threadTitle(t)" title="删除会话" @click="deletion?.show(t.id, g.owner)">×</button></div></div>
           <button v-if="!flat && !scope && !query.trim() && (g.members.length > sessions(g).length || g.owner.state.cursor)" class="quiet project-more" @click="openProject(g)">
             {{ g.members.length > sessions(g).length
               ? (g.owner.state.cursor ? `查看全部会话 · 已加载 ${g.members.length}+ →` : `查看全部会话 · ${g.members.length} →`)

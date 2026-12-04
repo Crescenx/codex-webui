@@ -4,7 +4,7 @@ import { viewerDocument, viewerWindow, viewerRoot, isElement, isHTMLElement } fr
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, toRaw, watch } from 'vue';
 import { defaultRangeExtractor, observeElementOffset, useVirtualizer } from '@tanstack/vue-virtual';
 import type { DeepReadonly } from 'vue';
-import type { Item, Thread } from '../../shared/protocol.ts';
+import { threadTitle, type Item, type Thread } from '../../shared/protocol.ts';
 import { runtimeName } from '../../shared/runtime.ts';
 import { useViewer } from '../store.ts';
 import { installCopy } from '../render.ts';
@@ -16,9 +16,10 @@ import MessageBody from './MessageBody.vue';
 import ActivityBlock from './ActivityBlock.vue';
 import ReasoningBlock from './ReasoningBlock.vue';
 import QuestionCard from './QuestionCard.vue';
-import ReferenceDialog from './ReferenceDialog.vue';
+import SessionPicker from './SessionPicker.vue';
 import ReferenceCard from './ReferenceCard.vue';
-import { referenceCategory, referenceSelectable } from '../../shared/references.ts';
+import { recordEntry, referenceCategory, referenceSelectable } from '../../shared/references.ts';
+import { referencePreview } from '../references.ts';
 import { createMathContextIndex } from '../math-context.ts';
 const emit = defineEmits<{ new: []; find: [] }>();
 const props = defineProps<{ thread?: DeepReadonly<Thread>; readonly?: boolean; searchInSidebar?:boolean; mobile?: boolean }>();
@@ -33,14 +34,33 @@ const pendingOutput=computed(()=>{
 const threadId = computed(() => current.value?.id || (props.readonly ? store.state.selectedAgentId : store.state.currentId));
 const targetTurn = computed(() => props.readonly ? '' : store.state.targetTurn);
 const targetItem = computed(() => props.readonly ? '' : store.state.targetItem);
-const referenceDialog=ref<InstanceType<typeof ReferenceDialog>>(), selecting=ref(false), selectedRecords=ref(new Set<string>());
+const sessionPicker=ref<InstanceType<typeof SessionPicker>>(), selecting=ref(false), selectedRecords=ref(new Set<string>());
 const selectedTools=computed(()=>allRows.value.filter(r=>selectedRecords.value.has(r.key) && referenceCategory(r.original)==='tool').length);
 function toggleRecord(row:TranscriptRow){const next=new Set(selectedRecords.value);if(next.has(row.key))next.delete(row.key);else next.add(row.key);selectedRecords.value=next;}
 function clearToolRecords(){selectedRecords.value=new Set(allRows.value.filter(r=>selectedRecords.value.has(r.key) && referenceCategory(r.original)!=='tool').map(r=>r.key));}
 function selectedInTrace(key:string){return selectedRecords.value.size?allRows.value.filter(r=>r.trace?.key===key && selectedRecords.value.has(r.key)).length:0;}
-function forwardRecords(){const positions=allRows.value.filter(r=>selectedRecords.value.has(r.key)).map(r=>({turnId:r.turn.id,itemId:r.original.id}));void referenceDialog.value?.showSnapshot(threadId.value,positions);}
-function referenceMessage(item:Item){return item.type==='userMessage'?current.value?.referenceMessages?.find(m=>m.id===item.clientId):undefined;}
-function messageReferences(item:Item){const ids=referenceMessage(item)?.references || [];return current.value?.references?.filter(r=>ids.includes(r.id)) || [];}
+const referenceRows = computed(() => new Map(current.value?.turnReferences?.map(row => [row.messageId, row])));
+function turnReferenceRow(item: Item) {
+  return item.type === 'userMessage' && typeof item.clientId === 'string' ? referenceRows.value.get(item.clientId) : undefined;
+}
+function clearSelection() {
+  selecting.value = false;
+  selectedRecords.value = new Set();
+}
+function forwardRecords() {
+  const thread = current.value;
+  if (!thread) return;
+  const entries = allRows.value.filter(r => selectedRecords.value.has(r.key)).map(r => {
+    const entry = recordEntry(r.original, r.turn);
+    return { ...entry, text: referencePreview(turnReferenceRow(r.original)?.legacyText ?? entry.text) };
+  });
+  const selected = entries.map(({ turnId, itemId }) => ({ turnId, itemId }));
+  if (selected.length) void sessionPicker.value?.show({ kind: 'excerpt', sourceThreadId: thread.id, title: threadTitle(thread), cwd: thread.cwd, runtimeId: thread.runtimeId, selected, entries });
+}
+function forwardSession() {
+  const thread = current.value;
+  if (thread) void sessionPicker.value?.show({ kind: 'session', sourceThreadId: thread.id, title: threadTitle(thread), cwd: thread.cwd, runtimeId: thread.runtimeId });
+}
 const memory = inject(transcriptMemoryKey)!;
 const reading = memory.reading(threadId.value), follow = ref(reading.follow);
 function project(): TranscriptRow[] {
@@ -210,7 +230,7 @@ function search() {
   const reset = needle !== searchedQuery; searchedQuery = needle;
   hits.value = needle ? allRows.value.flatMap(row => {
     const answer = !props.readonly && row.original.delivery === 'async' ? store.questionResponse(row.original).text : '';
-    const text = searchableText(row.original, row.turn) + (answer ? '\n' + answer : '');
+    const text = (turnReferenceRow(row.original)?.legacyText ?? searchableText(row.original, row.turn)) + (answer ? '\n' + answer : '');
     const at = text.toLocaleLowerCase().indexOf(needle);
     return at < 0 ? [] : [{ key: row.key, text: text.slice(Math.max(0, at - 40), at + needle.length + 100).replace(/\s+/g, ' ') }];
   }) : [];
@@ -263,9 +283,9 @@ defineExpose({openSearch});
   <div v-if="threadId" :class="searchInSidebar?'conversation-search-portal':'conversation-tools'" data-copy-ignore>
     <span v-if="!searchInSidebar && !readonly && store.state.hydrating" class="subtle" role="status">正在同步历史…</span>
     <button v-if="!mobile && !searchOpen && !searchInSidebar" type="button" class="quiet conversation-find" @click="openSearch">查找对话</button>
-    <div v-if="!mobile && !readonly && store.draft.value?.catalog.capabilities?.references?.snapshot" class="conversation-reference-actions">
-      <button type="button" class="quiet" :aria-pressed="selecting" @click="selecting=!selecting;selectedRecords=new Set()">{{ selecting?'取消多选':'选择转发' }}</button>
-      <button type="button" class="quiet" :disabled="!store.draft.value?.catalog.capabilities?.references?.session" :title="store.draft.value?.catalog.capabilities?.references?.reason" @click="referenceDialog?.showSession(threadId)">引用此 Session 到…</button>
+    <div v-if="current && !readonly" class="conversation-reference-actions">
+      <button v-if="allRows.length" type="button" class="quiet" :aria-pressed="selecting" @click="selecting ? clearSelection() : selecting = true">{{ selecting ? '取消多选' : '选择转发' }}</button>
+      <button type="button" class="quiet" @click="forwardSession">引用此会话到…</button>
     </div>
     <Teleport :to="searchHost||'body'" :disabled="!searchHost"><div v-if="searchOpen" class="conversation-search" role="search" aria-label="查找对话">
       <input ref="searchInput" v-model="query" type="search" aria-label="查找当前对话" placeholder="查找完整对话记录" @keydown.enter.prevent="goHit($event.shiftKey ? -1 : 1)" @keydown.esc.prevent="closeSearch">
@@ -275,7 +295,7 @@ defineExpose({openSearch});
     </div></Teleport>
   </div>
   <div v-if="selecting" class="reference-selection-bar" role="region" aria-label="转发选择">
-    <span role="status">已选 {{ selectedRecords.size }} 条 · 其中工具 {{ selectedTools }} 条</span><span class="subtle">默认只选文字；展开工具后可逐条勾选</span>
+    <span role="status">已选 {{ selectedRecords.size }} 条</span>
     <button v-if="selectedTools" type="button" class="quiet" @click="clearToolRecords">清除所选工具</button><button type="button" :disabled="!selectedRecords.size" @click="forwardRecords">转发到…</button>
   </div>
   <div :id="readonly ? 'agent-conversation' : 'conversation'" class="conversation" :class="{ 'has-history': rows.length }" ref="conversation" tabindex="0" :aria-label="readonly ? '子代理执行记录' : '对话记录'" @scroll="scroll" @scrollend="scrollEnd" @pointerdown.capture="scroll()" @pointerdown="hold($event); manualScroll($event)" @wheel.passive="manualScroll" @keydown="manualScroll">
@@ -286,25 +306,23 @@ defineExpose({openSearch});
       <div v-for="row in visible" :key="row.key" :ref="measure" class="virtual-row" :data-index="row.virtual.index" :data-row-key="row.key" :style="{ transform: `translateY(${row.virtual.start}px)`, '--pending-height': row.virtual.size + 'px' }">
         <button v-if="row.traceHeader" type="button" class="quiet trace-toggle" :aria-expanded="row.traceOpen" :data-turn-id="row.turn.id" data-copy-ignore @pointerdown="follow = false" @click="toggleTrace(row)">
           <span aria-hidden="true">{{ row.traceOpen ? '▾' : '▸' }}</span><span>思考与工具</span><span class="subtle">{{ row.trace!.count }} 条<span v-if="row.trace!.active"> · 进行中</span></span><span class="trace-action">{{ row.traceOpen ? '收起' : '展开' }}</span>
-          <strong v-if="selectedInTrace(row.trace!.key)">已选 {{ selectedInTrace(row.trace!.key) }} 条工具记录</strong>
+          <strong v-if="selectedInTrace(row.trace!.key)">已选 {{ selectedInTrace(row.trace!.key) }} 条</strong>
         </button>
         <article v-else class="message" :data-turn-id="row.turn.id" :class="[row.item.type === 'userMessage' ? 'user' : row.message ? 'assistant' : 'tool', { 'trace-item': row.trace, 'reasoning-continues': row.reasoning && row.reasoning.lastKey !== row.key, 'target-turn': row.turn.id === targetTurn, 'search-hit': hits[hitIndex]?.key === row.key }]">
-          <label v-if="selecting && referenceCategory(row.item)" class="record-select" data-copy-ignore><input type="checkbox" :checked="selectedRecords.has(row.key)" :disabled="!referenceSelectable(row.item,row.turn)" @change="toggleRecord(row)"> {{ referenceCategory(row.item)==='tool'?'选择此工具记录':'选择此消息' }}<span v-if="!referenceSelectable(row.item,row.turn)">（仍在生成）</span></label>
+          <label v-if="selecting && referenceCategory(row.item)" class="record-select" data-copy-ignore><input type="checkbox" :checked="selectedRecords.has(row.key)" :disabled="!referenceSelectable(row.item,row.turn)" @change="toggleRecord(row)"> {{ referenceCategory(row.item) === 'tool' ? '选择此工具记录' : referenceCategory(row.item) === 'reasoning' ? '选择此推理记录' : '选择此消息' }}<span v-if="!referenceSelectable(row.item,row.turn)">（仍在生成）</span></label>
           <div class="message-header" data-copy-ignore :hidden="!row.message"><span v-if="row.message">{{ row.item.type === 'userMessage' ? (readonly ? '任务输入' : '你') : row.item.type === 'handoff' ? '接手记录' : runtimeName((row.item.source || current || {}) as {runtimeId?: 'codex'}) + (row.item.type === 'plan' ? ' · Plan' : '') }}</span><button v-if="row.item.type === 'agentMessage' || row.item.type === 'plan'" type="button" class="quiet" @click="copy(row.source)">复制 Markdown</button></div>
           <QuestionCard v-if="!readonly && row.item.type === 'agentMessage' && row.item.delivery === 'async' && row.item.questions?.length" :item="row.item" :turn="row.turn" />
-          <MessageBody v-else-if="row.message" :source="referenceMessage(row.item)?.text ?? row.source" :markdown="row.item.type !== 'userMessage'" :thread-id="threadId" :item-key="row.key" :complete="row.turn.status !== 'inProgress'" :math-definitions="mathContexts.get(row.item.id)" @copy="copy" @layout="contentLayout" />
+          <MessageBody v-else-if="row.message" :source="turnReferenceRow(row.item)?.legacyText ?? row.source" :markdown="row.item.type !== 'userMessage'" :thread-id="threadId" :item-key="row.key" :complete="row.turn.status !== 'inProgress'" :math-definitions="mathContexts.get(row.item.id)" @copy="copy" @layout="contentLayout" />
           <ReasoningBlock v-else-if="row.reasoning" :item="row.item" :turn="row.turn" :group="row.reasoning" :thread-id="threadId" :item-key="row.key" :math-definitions="mathContexts.get(row.item.id)" @copy="copy" @layout="contentLayout" />
           <ActivityBlock v-else :item="row.item" :turn="row.turn" :cwd="current?.cwd" :view="row.view" @copy="copy" />
-          <ReferenceCard v-for="r in messageReferences(row.item)" :key="r.id" :reference="r" @toggle="layout" />
+          <div v-if="turnReferenceRow(row.item)?.references.length" class="turn-references" data-copy-ignore>
+            <ReferenceCard v-for="(r, i) in turnReferenceRow(row.item)?.references" :key="i" :reference="r" @toggle="layout()" />
+          </div>
         </article>
       </div>
     </div>
   </div>
   <div v-if="pendingOutput" role="status" class="muted">{{ pendingOutput }}</div>
   <button :id="readonly ? 'agent-latest' : 'latest'" class="quiet latest" :hidden="follow" @click="latest">↓ 回到最新</button>
-  <ReferenceDialog v-if="!readonly" ref="referenceDialog" />
+  <SessionPicker v-if="!readonly" ref="sessionPicker" :mobile="mobile" @forwarded="clearSelection" />
 </template>
-<style scoped>
-.reference-selection-bar{display:flex;align-items:center;gap:12px;padding:8px 20px;flex-wrap:wrap;border-bottom:1px solid var(--line,#d9d1c4)}.record-select{display:flex;align-items:center;gap:8px;padding:8px 0;font-size:13px}.record-select input{accent-color:var(--accent,#8d6545)}
-.conversation-reference-actions{display:flex;justify-content:flex-end;gap:8px}
-</style>

@@ -227,7 +227,7 @@ test('controls, scoped skill writes, settings and default application endpoint',
     for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
     const commander={model:'mock-fast',effort:'high',mode:'commander'};
     assert.equal((await request(`/threads/${threadId}/turns`,{text:'delegate',attachments:[],settings:commander})).status,200);
-    assert.match(String(turnInstructions.at(-1)),/^<!-- viewer-mode:commander -->\n[\s\S]*专注架构与方案构造/);
+    assert.match(String(turnInstructions.at(-1)),/^<!-- viewer-mode:commander -->\n[\s\S]*指挥官（Commander）[\s\S]*workspace="branch"/);
     assert.deepEqual((await (await request(`/threads/${threadId}/open`,{})).json()).thread.settings,commander);
     for(let i=0;i<40&&(await (await request(`/threads/${threadId}`)).json()).thread.status?.type==='active';i++)await new Promise(r=>setTimeout(r,25));
     await writeFile(path.join(dir,'data','commander.md'),'# Hot Reloaded Commander\n明确全面的验收标准 v2\n');

@@ -1,123 +1,358 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { References } from '../server/references.ts';
-import { recordEntry, referenceSelectable, referenceText } from '../shared/references.ts';
-import type { Thread, Obj } from '../shared/protocol.ts';
+import { buildReferenceContext, readSession, References, searchSession, searchSessionCatalog } from '../server/references.ts';
+import { recordEntry, referenceCategory, referenceSelectable } from '../shared/references.ts';
+import type { Obj, Thread, Turn } from '../shared/protocol.ts';
+import type { ReferenceInput } from '../shared/references.ts';
 import { AppServer } from '../server/adapter.ts';
+import { RuntimeServers } from '../server/runtimes.ts';
 import { serve } from '../server/main.ts';
 
-function source(): Thread {return {id:'source',cwd:'/tmp',name:'研究记录',turns:[{id:'turn',status:'completed',items:[
-  {id:'user',type:'userMessage',content:[{type:'text',text:'问题正文'},{type:'localImage',path:'/private/image.png'}]},
-  {id:'tool',type:'mcpToolCall',tool:'lookup',arguments:{query:'context',token:'private-token'},status:'completed',result:{content:[{type:'text',text:'工具证据'}],_meta:{secret:'private-state'}}},
-  {id:'answer',type:'agentMessage',text:'回答正文'},
-]}]};}
-async function dbTest(run:(db:References,filename:string)=>Promise<void>|void){const dir=await mkdtemp('/tmp/viewer-ref-unit-');const filename=dir+'/references.sqlite';const db=new References(filename);try{await run(db,filename);}finally{db.close();await rm(dir,{recursive:true,force:true});}}
+function source(): Thread {
+  return {id:'source',cwd:'/tmp',name:'研究记录',updatedAt:42,turns:[{id:'turn',status:'completed',items:[
+    {id:'user',type:'userMessage',content:[{type:'text',text:'Inspect ORCHID evidence'}, {type:'localImage',path:'/private/image.png'},
+      {type:'pdf',name:'paper.pdf'}, {type:'audio',name:'meeting.wav'}, {type:'skill',name:'review'}]},
+    {id:'reason',type:'reasoning',summary:['ORCHID rationale'],content:[{type:'text',text:'Reasoning details'}],encryptedContent:'secret reasoning'},
+    {id:'tool',type:'mcpToolCall',tool:'lookup',arguments:{query:'context',token:'private-token'},status:'completed',
+      result:{content:[{type:'text',text:'Tool evidence'}],_meta:{secret:'private-state'}}},
+    {id:'files',type:'fileChange',changes:[{path:'src/viewer.ts',kind:{type:'update'},diff:'context change'}]},
+    {id:'check',type:'commandExecution',command:'npm test',exitCode:0,aggregatedOutput:'pass\n'.repeat(1000)},
+    {id:'answer',type:'agentMessage',text:'Orchid evidence, ORCHID confirmed with sk-learn and Bearer token'},
+  ]}]};
+}
 
-test('snapshots preserve explicit source order, remain immutable, and never expand into hidden tools or files',()=>dbTest(db=>{
-  const t=source(),ref=db.create('target',t,'snapshot',[{turnId:'turn',itemId:'answer'},{turnId:'turn',itemId:'user'}]);
-  assert.deepEqual(ref.entries?.map(e=>e.itemId),['user','answer']);
-  assert.match(referenceText(ref),/未附带实体/);assert.doesNotMatch(referenceText(ref),/private\/image|工具证据/);
-  t.turns![0].items[2].text='later edit';assert.equal(db.get('target',ref.id).entries![1].text,'回答正文');
-  assert.equal(db.get('target',ref.id).active,false);assert.throws(()=>db.get('other',ref.id),/不属于/);
-  const tool=db.create('target',t,'snapshot',[{turnId:'turn',itemId:'tool'}]);assert.match(referenceText(tool),/工具证据/);assert.doesNotMatch(referenceText(tool),/private-token|private-state/);
-  assert.deepEqual(db.input('target',[]),[]);
-}));
-test('unfinished and unknown items are rejected; oversized snapshots are never silently truncated',()=>dbTest(db=>{
-  const t=source();t.turns![0].status='inProgress';
-  assert.equal(referenceSelectable(t.turns![0].items[0],t.turns![0]),true);
-  assert.throws(()=>db.create('target',t,'snapshot',[{turnId:'turn',itemId:'answer'}]),/仍在生成/);
-  assert.throws(()=>db.create('target',t,'snapshot',[{turnId:'turn',itemId:'absent'}]),/已变化/);
-  t.turns![0].status='completed';t.turns![0].items[2].text='中'.repeat(30000);
-  assert.throws(()=>db.create('target',t,'snapshot',[{turnId:'turn',itemId:'answer'}]),/64 KiB/);
-  assert.equal(recordEntry({id:'x',type:'agentMessage',text:'Bearer top-secret sk-secret'},t.turns![0]).text,'[redacted] [redacted]');
-}));
-test('session grants are target-bound, live across queries, frozen across pages, and revocable on cached reads',()=>dbTest(async db=>{
-  const t=source(),ref=db.create('target',t,'session');
-  const read=async()=>t;
-  await assert.rejects(db.tool('target','session_read',{referenceId:ref.id},read),/没有/);
-  db.begin('target','send',[ref.id],'read source','hash');db.finish('target','send',{});
-  const first=await db.tool('target','session_read',{referenceId:ref.id,mode:'items',limit:1},read) as Obj;
-  assert.equal((first.entries as Obj[])[0].itemId,'user');assert.ok(first.nextCursor);
-  t.turns![0].items.push({id:'new',type:'agentMessage',text:'后续消息'});
-  const continuation=await db.tool('target','session_read',{referenceId:ref.id,mode:'items',cursor:first.nextCursor},read) as Obj;
-  assert.deepEqual((continuation.entries as Obj[]).map(e=>e.itemId),['answer']);
-  const latest=await db.tool('target','session_search',{referenceId:ref.id,query:'后续'},read) as Obj;
-  assert.equal((latest.entries as Obj[])[0].itemId,'new');
-  const noTools=await db.tool('target','session_search',{referenceId:ref.id,query:'工具证据'},read) as Obj;assert.deepEqual(noTools.entries,[]);
-  const withTools=await db.tool('target','session_search',{referenceId:ref.id,query:'工具证据',includeTools:true},read) as Obj;assert.equal((withTools.entries as Obj[])[0].itemId,'tool');
-  await assert.rejects(db.tool('other','session_read',{referenceId:ref.id},read),/不属于/);
-  db.revoke('target',ref.id);await assert.rejects(db.tool('target','session_read',{referenceId:ref.id,mode:'items',cursor:first.nextCursor},read),/没有/);
-}));
-test('long Unicode records round-trip through bounded pages and reauthorize every cursor',()=>dbTest(async db=>{
-  const t=source();t.turns![0].items=[{id:'long',type:'agentMessage',text:'😀中文\\\n'.repeat(5000)}];
-  const ref=db.create('target',t,'session');db.begin('target','send',[ref.id],'','hash');
-  let cursor:unknown, text='', reads=0;
-  do {
-    const page=await db.tool('target','session_read',{referenceId:ref.id,mode:'items',maxBytes:2048,...(cursor?{cursor}:{})},async()=>{reads++;return t;}) as Obj;
-    assert.ok(Buffer.byteLength(JSON.stringify(page))<=2048);
-    text+=(page.entries as Obj[]).map(e=>e.text).join('');cursor=page.nextCursor;
-  }while(cursor);
-  assert.equal(text,t.turns![0].items[0].text);assert.ok(reads>2);
-}));
-test('delivery failure rolls back only new grants, uncertainty reconciles by native message ID, and receipts are idempotent',()=>dbTest(db=>{
-  const ref=db.create('target',source(),'session');db.begin('target','failed',[ref.id],'','f');db.fail('target','failed',false);assert.equal(db.get('target',ref.id).active,false);
-  db.begin('target','sent',[ref.id],'context','hash');db.fail('target','sent',true);
-  assert.throws(()=>db.previous('target','sent','hash'),/尚未确认/);
-  db.reconcile({id:'target',cwd:'/tmp',turns:[{id:'native',status:'completed',items:[{id:'item',type:'userMessage',clientId:'sent'}]}]});
-  assert.equal(db.previous('target','sent','hash')?.turnId,'native');assert.throws(()=>db.previous('target','sent','changed'),/不同内容/);
-}));
-
-test('HTTP and MCP references work with legacy turns, native identity, revoked grants, and duplicate delivery',async()=>{
-  const dir=await mkdtemp('/tmp/viewer-ref-http-'),adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
-  const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
-  try{
-    const cookie=(await fetch(app.launchUrl,{redirect:'manual'})).headers.get('set-cookie')!.split(';')[0];
-    const http=async(p:string,b?:unknown)=>{const r=await fetch(app.origin+'/api'+p,{method:b===undefined?'GET':'POST',headers:{Cookie:cookie,Origin:app.origin,'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)});const v=await r.json();if(!r.ok)throw new Error(v.error);return v;};
-    const idle=async(id:string)=>{for(let i=0;i<100;i++){if((await http(`/threads/${id}?refresh=1`)).thread.status.type==='idle')return;await delay(20);}throw new Error('fixture did not finish');};
-    const a=(await http('/threads',{cwd:dir})).thread.id,b=(await http('/threads',{cwd:dir})).thread.id;
-    await adapter.call('mock/turn',{threadId:a,turnId:'source-turn',items:source().turns![0].items});
-    const capabilities=await http('/controls?threadId='+b);assert.equal(capabilities.capabilities.references.session,true);
-    await http(`/threads/${b}/turns`,{text:'legacy message',attachments:[]});await idle(b);
-    const {reference}=await http(`/threads/${b}/references`,{kind:'session',sourceThreadId:a});
-    await assert.rejects(adapter.call('mock/references',{threadId:b,name:'session_read',arguments:{referenceId:reference.id}}),/没有/);
-    const input={text:'inspect',attachments:[],references:[reference.id],clientMessageId:'ref-send'};
-    await http(`/threads/${b}/turns`,input);await http(`/threads/${b}/turns`,input);await idle(b);
-    const view=await http(`/threads/${b}?refresh=1`);assert.equal(view.thread.turns.length,2);assert.equal(view.thread.referenceMessages[0].id,'ref-send');
-    const result=await adapter.call('mock/references',{threadId:b,name:'session_read',arguments:{referenceId:reference.id,mode:'items'}});assert.equal((result.entries as Obj[]).length,2);
-    await assert.rejects(adapter.call('mock/references',{threadId:b,noIdentity:true,name:'references_list',arguments:{}}),/会话身份/);
-    await http(`/threads/${b}/references/${reference.id}`,{action:'revoke'});
-    await assert.rejects(adapter.call('mock/references',{threadId:b,name:'session_read',arguments:{referenceId:reference.id}}),/没有/);
-  }finally{await app.stop();await rm(dir,{recursive:true,force:true});}
+test('digest uses session signals and excerpts preserve finished records in source order',async()=>{
+  const thread=source(), turn=thread.turns![0];
+  const refs: ReferenceInput[] = [{kind:'session',sourceThreadId:thread.id},{kind:'excerpt',sourceThreadId:thread.id,
+    selected:[{turnId:turn.id,itemId:'answer'},{turnId:turn.id,itemId:'user'},{turnId:turn.id,itemId:'tool'}]}];
+  let calls=0;
+  const result=await buildReferenceContext(refs,async(id, history)=>{calls++;assert.equal(id,thread.id);assert.equal(history,true);return thread;});
+  assert.equal(calls,1);
+  assert.match(result.contextValue,/Historical reference data/);
+  assert.match(result.contextValue,/Last test: npm test \(exit 0\)/);
+  assert.match(result.contextValue,/Changed files: src\/viewer.ts/);
+  assert.match(result.contextValue,/viewer_context\.session_read/);
+  assert.match(result.contextValue,/sk-learn and Bearer token/);
+  assert.match(result.contextValue,/\[图片: image\.png\][\s\S]*\[PDF: paper\.pdf\][\s\S]*\[音频: meeting\.wav\][\s\S]*\[\$review\]/);
+  assert.doesNotMatch(result.contextValue,/private-token|private-state|\/private\/image|<transcript_snapshot>/);
+  assert.deepEqual(result.items[1].entries?.map(e=>e.itemId),['user','tool','answer']);
+  assert.equal(referenceCategory(turn.items[1]),'reasoning');
+  assert.equal(recordEntry(turn.items[1],turn).text,'ORCHID rationale\nReasoning details');
+  turn.status='inProgress';
+  assert.equal(referenceSelectable(turn.items[0],turn),true);
+  await assert.rejects(buildReferenceContext([refs[1]],async()=>thread),/仍在生成/);
 });
 
-test('reference queues validate the entire batch before interrupting and preserve mixed attachment display on flush',async()=>{
-  const dir=await mkdtemp('/tmp/viewer-ref-queue-'),adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+test('an oversized excerpt folds to head and tail with an exact item address and lightweight persistence',async()=>{
+  const thread=source(), item=thread.turns![0].items.at(-1)!;
+  item.text='HEAD'+'😀中'.repeat(40000)+'TAIL';
+  const {items,contextValue}=await buildReferenceContext([{kind:'excerpt',sourceThreadId:thread.id,selected:[{turnId:'turn',itemId:item.id}]}],async()=>thread);
+  assert.match(contextValue,/HEAD[\s\S]+Full item: viewer_context\.session_read\(view="item", threadId="source", turnIndex=0, itemIndex=5\)[\s\S]+TAIL/);
+  assert.ok(Buffer.byteLength(contextValue)<49*1024);
+  assert.ok(items[0].entries![0].text.length<2000);
+});
+
+test('many references and history larger than the retired view cache limits remain readable',async()=>{
+  const thread=source(), tail='unique evidence at the end';
+  thread.turns![0].items.push({id:'large',type:'agentMessage',text:'x'.repeat(9*1024*1024)+tail});
+  const hits=searchSession(thread,{query:'unique evidence'});
+  assert.equal(hits.totalHits,1);
+  assert.match(hits.hits[0].snippet,/unique evidence at the end/);
+  const refs=Array.from({length:16},()=>({kind:'session' as const,sourceThreadId:thread.id}));
+  const result=await buildReferenceContext(refs,async()=>thread);
+  assert.equal(result.items.length,16);
+  assert.ok(Buffer.byteLength(result.contextValue)<33*1024);
+});
+
+test('session read exposes a negative-index turn window, summary counts, and full tool output by item',()=>{
+  const thread=source(), original=thread.turns![0];
+  thread.turns=[0,1,2,3,4].map(i=>({...original,id:'turn-'+i}));
+  const recent=readSession(thread,{fromTurn:-3,turnCount:3}) as Obj;
+  assert.deepEqual((recent.turns as {turnIndex:number}[]).map(t=>t.turnIndex),[2,3,4]);
+  const tool=(recent.turns as {items:Obj[]}[])[0].items.find(i=>i.itemId==='check')!;
+  assert.match(String(tool.text),/npm test/);
+  assert.ok(String(tool.text).length<700);
+  assert.equal((recent.turns as {items:Obj[]}[])[0].items.some(i=>i.role==='reasoning'),false);
+  const summary=readSession(thread,{view:'summary'}) as Obj;
+  assert.equal(summary.totalTurns,5);
+  assert.deepEqual(summary.changedFiles,['src/viewer.ts']);
+  assert.equal((summary.lastTest as Obj).exitCode,0);
+  assert.equal((summary.turns as Obj[])[0].reasoningCount,1);
+  assert.equal((summary.turns as Obj[])[0].toolCount,3);
+  assert.match(String((summary.turns as Obj[])[0].userPreview),/Inspect ORCHID/);
+  const exact=readSession(thread,{view:'item',turnId:'turn-2',itemId:'check'}) as Obj;
+  assert.match(String(exact.text),/pass\n(?:pass\n){999}/);
+  assert.equal(exact.done,true);
+});
+
+test('item continuations round-trip UTF-16 and start at a safe boundary',()=>{
+  const thread=source(), text='x'.repeat(999)+'😀中文\\\n'.repeat(800);
+  thread.turns![0].items.push({type:'agentMessage',id:'large',text});
+  let offset=0, reconstructed='', pages=0;
+  do {
+    const page=readSession(thread,{view:'item',turnIndex:0,itemIndex:6,charOffset:offset,maxChars:1000}) as Obj;
+    assert.equal(page.totalChars,text.length);
+    assert.equal(page.charOffset,offset);
+    assert.doesNotMatch(String(page.text),/^[\udc00-\udfff]|[\ud800-\udbff]$/);
+    reconstructed+=page.text;
+    pages++;
+    if(page.done)break;
+    assert.ok(Number(page.nextCharOffset)>offset);
+    offset=Number(page.nextCharOffset);
+  } while (offset<text.length);
+  assert.equal(reconstructed,text);
+  assert.ok(pages>2);
+  assert.equal((readSession(thread,{view:'item',turnIndex:0,itemIndex:6,charOffset:1000,maxChars:1000}) as Obj).charOffset,999);
+});
+
+test('session search matches AND terms or regex, counts hits, and pages original coordinates',()=>{
+  const thread=source();
+  const matches=searchSession(thread,{query:'evidence ORCHID',limit:1});
+  assert.equal(matches.totalHits,2);assert.equal(matches.hasMore,true);
+  assert.deepEqual(matches.hits.map(h=>[h.turnIndex,h.itemIndex,h.role,h.matchCount]),[[0,0,'user',2]]);
+  const later=searchSession(thread,{query:'evidence ORCHID',offset:1,limit:1});
+  assert.deepEqual(later.hits.map(h=>[h.itemId,h.matchCount]),[['answer',3]]);
+  assert.equal(later.hasMore,false);
+  assert.match(later.hits[0].snippet,/Orchid evidence/);
+  assert.equal(searchSession(thread,{query:'orchid\\s+rationale',regex:true}).hits[0].role,'reasoning');
+  assert.throws(()=>searchSession(thread,{query:'[',regex:true}),{status:400});
+  const catalog=searchSessionCatalog([{id:'old',cwd:'/tmp/project',name:'Orchid',preview:'a note',updatedAt:1},
+    {id:'new',cwd:'/other/project',name:'Orchid note',updatedAt:2}],{query:'project orchid',cwd:'/tmp/project',limit:1});
+  assert.deepEqual(catalog.hits.map(h=>h.id),['old']);assert.equal(catalog.totalHits,2);assert.equal(catalog.hasMore,true);
+});
+
+test('regex search and catalog search return 400 within one second when their execution budget expires',()=>{
+  const overBudget = () => {
+    const until = performance.now() + 400;
+    while (performance.now() < until) { /* Simulate expensive matching work inside the search. */ }
+    return 'test';
+  };
+  const thread = source();
+  const [answer] = thread.turns![0].items.slice(-1);
+  Object.defineProperty(answer, 'text', {get: overBudget});
+  for (const search of [
+    () => searchSession(thread, {query:'test',regex:true}),
+    () => searchSessionCatalog([{id:'test',cwd:'/tmp',get name(){ return overBudget(); }}], {query:'test',regex:true}),
+  ]) {
+    const start = performance.now();
+    assert.throws(search, {status:400,message:'正则表达式匹配超时，请简化表达式或使用关键词检索'});
+    assert.ok(performance.now() - start < 1000);
+  }
+});
+
+test('legacy reference rows remain untouched and expose deduplicated legacy message text',async()=>{
+  const dir=await mkdtemp('/tmp/reference-sqlite-'),file=dir+'/references.sqlite',legacy=new DatabaseSync(file);
+  legacy.exec('CREATE TABLE refs(id TEXT PRIMARY KEY,target TEXT,data TEXT); CREATE TABLE reference_deliveries(target TEXT,id TEXT,data TEXT,PRIMARY KEY(target,id));');
+  const row={id:'legacy-ref',kind:'snapshot',title:'Original',sourceThreadId:'source',entries:[recordEntry(source().turns![0].items[0],source().turns![0])]};
+  legacy.prepare('INSERT INTO refs VALUES(?,?,?)').run(row.id,'target',JSON.stringify(row));
+  const delivery=JSON.stringify({id:'legacy',references:[row.id],text:'Original text',state:'sending',fingerprint:'old'});
+  legacy.prepare('INSERT INTO reference_deliveries VALUES(?,?,?)').run('target','legacy',delivery);
+  const db=new References(file);
+  try {
+    assert.equal((await stat(file)).mode&0o777,0o600);
+    assert.deepEqual(db.data('other'),{});
+    assert.deepEqual(db.data('target').turnReferences?.[0],{messageId:'legacy',legacyText:'Original text',
+      references:[{kind:'snapshot',title:'Original',sourceThreadId:'source',cwd:undefined,excerptCount:1,entries:row.entries}]});
+    db.record('target','legacy',[{kind:'session',title:'New card',sourceThreadId:'new'}]);
+    assert.deepEqual(db.data('target').turnReferences,[{messageId:'legacy',legacyText:'Original text',references:[{kind:'session',title:'New card',sourceThreadId:'new'}]}]);
+    assert.equal(legacy.prepare('SELECT data FROM reference_deliveries').get()!.data,delivery);
+    assert.equal(legacy.prepare('SELECT data FROM refs').get()!.data,JSON.stringify(row));
+  } finally {db.close();legacy.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test('a corrupt row from each reference table is skipped without losing valid rows',async t=>{
+  const dir=await mkdtemp('/tmp/reference-sqlite-'),file=dir+'/references.sqlite',legacy=new DatabaseSync(file);
+  legacy.exec('CREATE TABLE refs(id TEXT PRIMARY KEY,target TEXT,data TEXT); CREATE TABLE reference_deliveries(target TEXT,id TEXT,data TEXT,PRIMARY KEY(target,id));');
+  const db=new References(file), warn=t.mock.method(console,'warn',()=>{});
+  try {
+    legacy.prepare('INSERT INTO turn_references VALUES(?,?,?)').run('target','broken-current','{');
+    legacy.prepare('INSERT INTO refs VALUES(?,?,?)').run('broken-ref','target','{');
+    legacy.prepare('INSERT INTO refs VALUES(?,?,?)').run('good-ref','target',JSON.stringify({kind:'session',title:'Legacy',sourceThreadId:'old'}));
+    const delivery=legacy.prepare('INSERT INTO reference_deliveries VALUES(?,?,?)');
+    delivery.run('target','broken-delivery','{');
+    delivery.run('target','good-delivery',JSON.stringify({references:['broken-ref','good-ref'],text:'Legacy message'}));
+    db.record('target','good-current',[{kind:'session',title:'Current',sourceThreadId:'new'}]);
+    const rows=db.data('target').turnReferences!;
+    assert.deepEqual(rows.map(row=>row.messageId),['good-current','good-delivery']);
+    assert.deepEqual(rows.map(row=>row.references.map(ref=>ref.sourceThreadId)),[['new'],['old']]);
+    assert.equal(rows[1].legacyText,'Legacy message');
+    assert.equal(warn.mock.callCount(),3);
+  } finally {db.close();legacy.close();await rm(dir,{recursive:true,force:true});}
+});
+
+async function fixture(run:(dir:string,adapter:AppServer,http:(path:string,body?:unknown)=>Promise<Response>)=>Promise<void>) {
+  const dir=await mkdtemp('/tmp/viewer-ref-http-'),adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')],
+    env:{...process.env,VIEWER_FAKE_PAGE_SIZE:'1'}});
+  const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
+  try {
+    const cookie=(await fetch(app.launchUrl,{redirect:'manual'})).headers.get('set-cookie')!.split(';')[0];
+    await run(dir,adapter,(p,b)=>fetch(app.origin+'/api'+p,{method:b===undefined?'GET':'POST',headers:{Cookie:cookie,Origin:app.origin,'Content-Type':'application/json'},body:b===undefined?undefined:JSON.stringify(b)}));
+  } finally {await app.stop();await rm(dir,{recursive:true,force:true});}
+}
+
+async function ok(response: Promise<Response>) {
+  const r=await response,v=await r.json();assert.equal(r.status,200,v.error);return v;
+}
+
+test('session catalog shares in-flight refreshes, patches notices and exposes partial cached results',()=>fixture(async(dir,adapter,http)=>{
+  const native=adapter.call.bind(adapter);
+  let enter!:()=>void, release!:()=>void;
+  const entered=new Promise<void>(resolve=>{enter=resolve;}), gate=new Promise<void>(resolve=>{release=resolve;});
+  let scans=0, mode:'ok'|'runtimeErrors'|'fail'='ok';
+  const existing={id:'existing',cwd:dir,name:'Before rename'};
+  adapter.call=async(method,params={})=>{
+    if(method!=='thread/list')return native(method,params);
+    if(++scans===1){enter();await gate;}
+    if(mode==='fail')throw Error('thread list unavailable');
+    if(mode==='runtimeErrors')return {data:[],runtimeErrors:{codex:'runtime offline'}};
+    return {data:[existing]};
+  };
+  const notice=(method:string,params:Obj)=>adapter.emit('notice',{method,params});
+  const lookup=(q='')=>ok(http('/threads/search?q='+encodeURIComponent(q)));
+  const first=lookup();
+  await entered;
+  notice('thread/name/updated',{threadId:existing.id,threadName:'After rename'});
+  notice('thread/started',{thread:{id:'new',cwd:dir,name:'New catalog session'}});
+  const second=lookup();
+  await new Promise(resolve=>setTimeout(resolve,25));
+  release();
+  for(const result of await Promise.all([first,second]))assert.deepEqual(result.data.map((t:Obj)=>t.title).sort(),['After rename','New catalog session']);
+  assert.equal(scans,1);
+  notice('viewer/threadPreview',{threadId:'new',preview:'A distinctive preview'});
+  notice('turn/completed',{threadId:'new',turn:{id:'done',status:'completed',items:[]}});
+  assert.equal((await lookup('distinctive')).data[0].id,'new');
+  notice('thread/archived',{threadId:'new'});
+  assert.deepEqual((await lookup('distinctive')).data,[]);
+  assert.equal(scans,1);
+
+  for(const failure of ['runtimeErrors','fail'] as const){
+    mode=failure;
+    adapter.emit('online');
+    const partial=await lookup('rename');
+    assert.deepEqual(partial.data.map((t:Obj)=>t.title),['After rename']);
+    assert.equal(partial.partial,true);
+    assert.match(partial.warning,failure==='fail'?/thread list unavailable/:/runtime offline/);
+    assert.equal((await lookup()).warning,partial.warning);
+  }
+  assert.equal(scans,3);
+  mode='ok';
+  adapter.emit('online');
+  const recovered=await lookup();
+  assert.equal(recovered.warning,undefined);
+  assert.equal(recovered.partial,undefined);
+  assert.equal(scans,4);
+}));
+
+test('an explicitly requested subagent bypasses its placeholder but stays out of the user catalog',t=>fixture(async(dir,adapter,http)=>{
+  const parent=(await adapter.call('thread/start',{cwd:dir})).thread as Thread;
+  const child='placeholder-child', prompt='Read this private subagent evidence';
+  await adapter.call('mock/agent',{threadId:parent.id,id:child,prompt,silent:true});
+  const native=adapter.call.bind(adapter), nativeRead:string[]=[];
+  adapter.call=async(method,params={})=>{
+    if(method==='thread/read')nativeRead.push(String(params.threadId));
+    if(method==='thread/list')return {data:[parent,{id:child,cwd:dir,preview:prompt},{id:'native-child',cwd:dir,parentThreadId:parent.id,preview:prompt}]};
+    return native(method,params);
+  };
+  t.mock.method(RuntimeServers.prototype,'isSubagent',(id:string)=>id===child);
+  adapter.emit('notice',{method:'thread/status/changed',params:{threadId:child,status:{type:'idle'}}});
+  assert.deepEqual((await ok(http('/threads/search?q=evidence'))).data,[]);
+  const item=await adapter.call('mock/context',{threadId:parent.id,name:'session_read',arguments:{threadId:child,view:'item',turnIndex:0,itemIndex:0}});
+  assert.equal(item.text,prompt);
+  assert.equal(nativeRead.filter(id=>id===child).length,1);
+}));
+
+test('turn submissions reject self-session references in both the draft and queued inputs',()=>fixture(async(dir,adapter,http)=>{
+  const {thread}=await ok(http('/threads',{cwd:dir})),route='/threads/'+thread.id+'/turns';
+  const references=[{kind:'session',sourceThreadId:thread.id}];
+  for(const input of [
+    {references},
+    {delivery:'flush',batchId:'flush',queued:[{id:'queued',turnId:'previous',references}]},
+  ]) {
+    const response=await http(route,{text:'test',attachments:[],...input});
+    assert.equal(response.status,400);
+    assert.deepEqual(await response.json(),{error:'无需引用当前会话'});
+  }
+  const native=(await adapter.call('thread/read',{threadId:thread.id,includeTurns:true})).thread as Thread;
+  assert.equal(native.turns!.length,0);
+}));
+
+test('HTTP and MCP share authorized session sources, search metadata pages, and dispatch clean native context',()=>fixture(async(dir,adapter,http)=>{
+  const current=dir+'/current',other=dir+'/other';await mkdir(current);await mkdir(other);
+  const catalogThread=async(cwd:string,name:string)=>{
+    const t=(await adapter.call('thread/start',{cwd})).thread as Thread;
+    await adapter.call('thread/name/set',{threadId:t.id,name});return t.id;
+  };
+  const currentId=await catalogThread(current,'Orchid source');
+  const otherId=await catalogThread(other,'Orchid notes');
+  const outside=await catalogThread('/etc','Orchid outside');
+  const target=(await ok(http('/threads',{cwd:current}))).thread.id as string;
+  await adapter.call('mock/turn',{threadId:otherId,turnId:'source-turn',items:source().turns![0].items});
+  const calls: {method:string;params:Obj}[]=[];
+  const native=adapter.call.bind(adapter);
+  adapter.call=async(method,params={})=>{calls.push({method,params});return native(method,params);};
+  const search='/threads/search?q=orchid&cwd='+encodeURIComponent(current)+'&limit=3';
+  assert.deepEqual((await ok(http(search))).data.map((v:Obj)=>v.id),[currentId,otherId]);
+  assert.ok(calls.filter(c=>c.method==='thread/list').length>=3);
+  assert.equal(calls.filter(c=>c.method==='thread/read').length,0);
+  calls.length=0;
+  assert.deepEqual((await ok(http(search))).data.map((v:Obj)=>v.id),[currentId,otherId]);
+  assert.equal(calls.filter(c=>c.method==='thread/list').length,0);
+  // The caller was seeded in the native runtime, without opening it in Viewer.
+  const mcp=(name:string,args:Obj,threadId=currentId)=>adapter.call('mock/context',{threadId,name,arguments:args});
+  const catalog=await mcp('session_search',{query:'orchid',limit:1});
+  assert.equal(catalog.totalHits,2);assert.equal(catalog.hasMore,true);
+  calls.length=0;
+  const exact=await mcp('session_read',{threadId:otherId,view:'item',turnIndex:0,itemIndex:5});
+  assert.match(String(exact.text),/sk-learn and Bearer token/);
+  assert.equal(calls.filter(c=>c.method==='thread/read'&&c.params.threadId===otherId).length,1);
+  calls.length=0;
+  await mcp('session_read',{threadId:currentId});
+  assert.equal(calls.filter(c=>c.method==='thread/read'&&c.params.threadId===currentId).length,1);
+  await assert.rejects(mcp('session_read',{threadId:outside}),/未在 --root/);
+  await assert.rejects(mcp('session_search',{threadId:outside,query:'orchid'}),/未在 --root/);
+  await assert.rejects(mcp('session_read',{threadId:otherId},outside),/未在 --root/);
+  const send=(body:Obj)=>http('/threads/'+target+'/turns',{text:'use the record',attachments:[],...body});
+  assert.equal((await send({references:[{kind:'session',sourceThreadId:outside}]})).status,403);
+  const payload={references:[{kind:'session',sourceThreadId:otherId}],clientMessageId:'ref-send'};
+  const result=await ok(send(payload));
+  assert.equal(result.messageId,'ref-send');
+  const nativeTurn=((await adapter.call('thread/read',{threadId:target,includeTurns:true})).thread as Thread).turns![0] as Turn & {additionalContext: Record<string,Obj>};
+  assert.deepEqual(nativeTurn.items[0].content,[{type:'text',text:'use the record',text_elements:[]}]);
+  assert.equal(nativeTurn.items[0].clientId,'ref-send');
+  assert.equal(nativeTurn.additionalContext['viewer:references'].kind,'application');
+  assert.match(String(nativeTurn.additionalContext['viewer:references'].value),/Orchid evidence/);
+  assert.deepEqual((await ok(http('/threads/'+target))).thread.turnReferences.map((v:Obj)=>v.messageId),['ref-send']);
+}));
+
+test('steer and flush send folded excerpts and validate the whole batch before interrupting',()=>fixture(async(dir,adapter,http)=>{
+  const a=(await ok(http('/threads',{cwd:dir}))).thread.id,b=(await ok(http('/threads',{cwd:dir}))).thread.id,route='/threads/'+b+'/turns';
   const native=adapter.call.bind(adapter);let interrupts=0;
   adapter.call=async(method,params={})=>{if(method==='turn/interrupt')interrupts++;return native(method,params);};
-  const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
-  try{
-    const cookie=(await fetch(app.launchUrl,{redirect:'manual'})).headers.get('set-cookie')!.split(';')[0];
-    const headers={Cookie:cookie,Origin:app.origin,'Content-Type':'application/json'};
-    const request=(p:string,b?:unknown)=>fetch(app.origin+'/api'+p,{method:b===undefined?'GET':'POST',headers,body:b===undefined?undefined:JSON.stringify(b)});
-    const http=async(p:string,b?:unknown)=>{const r=await request(p,b),v=await r.json();assert.equal(r.status,200,v.error);return v;};
-    const a=(await http('/threads',{cwd:dir})).thread.id,b=(await http('/threads',{cwd:dir})).thread.id,route=`/threads/${b}`;
-    await adapter.call('mock/turn',{threadId:a,turnId:'source',items:[{id:'large',type:'agentMessage',text:'a'.repeat(33000)},{id:'small',type:'agentMessage',text:'small record'}]});
-    const create=async(itemId:string)=>(await http(route+'/references',{kind:'snapshot',sourceThreadId:a,selected:[{turnId:'source',itemId}]})).reference;
-    const large=await create('large'),another=await create('large'),small=await create('small');
-    const {turn}=await http(route+'/turns',{text:'hold-tool',attachments:[]});
-    const receipt=await http(route+'/turns',{text:'queued with reference',attachments:[],references:[large.id],clientMessageId:'queued-ref',delivery:'steer',expectedTurnId:turn.id});
-    const queued=[{id:receipt.messageId,turnId:turn.id,text:'queued with reference',attachments:[],references:[large.id]}];
-    const oversized=await request(route+'/turns',{text:'replacement',attachments:[],references:[another.id],queued,batchId:'too-large',delivery:'flush',expectedTurnId:turn.id});
-    assert.equal(oversized.status,413);assert.equal(interrupts,0);
-    const upload=await(await fetch(app.origin+'/api/attachments?name=note.txt',{method:'POST',headers:{...headers,'Content-Type':'application/octet-stream'},body:'attached text'})).json();
-    await http(route+'/turns',{text:'replacement',attachments:[upload.id],references:[small.id],queued,batchId:'valid-flush',delivery:'flush',expectedTurnId:turn.id});
-    assert.equal(interrupts,1);
-    const view=await http(route);const message=view.thread.referenceMessages.find((m:Obj)=>m.id==='valid-flush');
-    assert.deepEqual(message.references,[large.id,small.id]);assert.match(message.text,/queued with reference/);assert.match(message.text,/note.txt/);assert.doesNotMatch(message.text,/transcript_snapshot/);
-    const item=view.thread.turns.at(-1).items.find((i:Obj)=>i.type==='userMessage');
-    assert.equal(item.clientId,'valid-flush');assert.ok(item.content.some((p:Obj)=>String(p.text).includes('small record')));
-  }finally{await app.stop();await rm(dir,{recursive:true,force:true});}
-});
+  await adapter.call('mock/turn',{threadId:a,turnId:'src',items:[
+    {id:'large',type:'agentMessage',text:'HEAD'+'界'.repeat(40000)+'TAIL'},
+    {id:'small',type:'agentMessage',text:'small record'},
+  ]});
+  const ref=(itemId:string)=>({kind:'excerpt',sourceThreadId:a,selected:[{turnId:'src',itemId}]});
+  const {turn}=await ok(http(route,{text:'hold-tool',attachments:[]}));
+  const queuedReceipt=await ok(http(route,{text:'queued',attachments:[],references:[ref('large')],clientMessageId:'queued-ref',delivery:'steer',expectedTurnId:turn.id}));
+  assert.equal(queuedReceipt.messageId,'queued-ref');
+  const nativeBefore=((await adapter.call('thread/read',{threadId:b,includeTurns:true})).thread as Thread).turns![0] as Turn & {steeredContext:{messageId:string;additionalContext:Record<string,Obj>}[]};
+  assert.match(String(nativeBefore.steeredContext[0].additionalContext['viewer:references'].value),/HEAD[\s\S]+Full item:[\s\S]+TAIL/);
+  const queued=[{id:queuedReceipt.messageId,turnId:turn.id,text:'queued',attachments:[],references:[ref('large')]}];
+  const flush={text:'replacement',attachments:[],queued,batchId:'replacement-ref',delivery:'flush',expectedTurnId:turn.id};
+  assert.equal((await http(route,{...flush,references:[ref('absent')]})).status,409);
+  assert.equal(interrupts,0);
+  const sent=await ok(http(route,{...flush,references:[ref('small')]}));
+  assert.equal(interrupts,1);
+  assert.deepEqual(sent.handledQueuedIds,['queued-ref']);
+  const nativeAfter=((await adapter.call('thread/read',{threadId:b,includeTurns:true})).thread as Thread).turns!.at(-1)! as Turn & {additionalContext:Record<string,Obj>};
+  const item=nativeAfter.items.find(i=>i.type==='userMessage')!;
+  assert.equal(item.clientId,'replacement-ref');
+  assert.deepEqual(item.content?.map(p=>p.text),['queued','replacement']);
+  assert.match(String(nativeAfter.additionalContext['viewer:references'].value),/Full item:[\s\S]+small record/);
+  const projection=(await ok(http('/threads/'+b))).thread.turnReferences.find((r:Obj)=>r.messageId==='replacement-ref');
+  assert.deepEqual(projection.references.map((r:{entries:{itemId:string}[]})=>r.entries[0].itemId),['large','small']);
+}));

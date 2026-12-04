@@ -117,3 +117,16 @@
 .viewer-mobile .standalone-onboarding { margin: 16px; padding: 24px; }
 .mobile-manage-nodes { white-space: nowrap; }
 .viewer-mobile .node-config textarea { font-size: 16px; }
+
+.mobile-workspace .session-suggestions { position: static; margin: 2px 7px; box-shadow: none; }
+.mobile-workspace .session-candidate-list { max-height: min(180px, 24dvh); }
+.mobile-workspace .session-picker-option, .viewer-mobile .session-picker-option { min-height: 44px; padding: 6px 9px; }
+.viewer-mobile .session-picker { margin-bottom: max(10px, env(safe-area-inset-bottom)); }
+.viewer-mobile .session-picker-search { padding-inline: 12px; }
+.mobile-workspace .reference-summary :is(.reference-label, .reference-source, .reference-remove) { min-height: 44px; }
+.mobile-workspace .reference-summary .reference-label { flex-wrap: wrap; column-gap: 5px; row-gap: 0; }
+.mobile-workspace .reference-summary .reference-remove { min-width: 44px; }
+.mobile-workspace .reference-title { flex: 1; }
+.mobile-workspace .reference-directory { max-width: 7ch; }
+.mobile-workspace .conversation-reference-actions, .mobile-workspace .reference-selection-bar { padding-inline: 10px; gap: 2px; }
+.mobile-workspace .record-select { min-height: 44px; }

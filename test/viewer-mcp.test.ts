@@ -8,7 +8,7 @@ import { attachmentPrefix } from '../server/hybrid.ts';
 import { serve } from '../server/main.ts';
 import { RuntimeServers } from '../server/runtimes.ts';
 import { mediaMime } from '../server/security.ts';
-import type { Obj } from '../shared/protocol.ts';
+import type { Obj, Thread, Turn } from '../shared/protocol.ts';
 
 const pdf = Buffer.from('header padded before %PDF-1.5\nexample PDF fixture');
 const wav = Buffer.from('RIFF\x00\x00\x00\x00WAVEfmt ');
@@ -73,7 +73,7 @@ class Recording extends AppServer {
   }
 }
 
-test('Viewer MCP serves both runtimes and preserves attachment grants for native and fallback media', async () => {
+test('Viewer MCP serves session and attachment context across both runtimes', async () => {
   const dir = await mkdtemp('/tmp/viewer-mcp-http-');
   const codex = new Recording('mock', false), google = new Recording('gem-mock', true);
   const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter: codex, antigravity: google });
@@ -103,8 +103,21 @@ test('Viewer MCP serves both runtimes and preserves attachment grants for native
       const created = await api('/threads', { cwd: dir, model });
       assert.equal(created.status, 200, await created.clone().text());
       const threadId: string = (await created.json()).thread.id;
-      const turn = await api('/threads/' + encodeURIComponent(threadId) + '/turns', { text: 'hold-tool', attachments });
+      const nativeId = runtime === 'antigravity' ? threadId.slice(4) : threadId;
+      const source = (await backend.call('thread/start',{cwd:dir})).thread as Thread;
+      const sourceId = runtime === 'antigravity' ? 'agy:' + source.id : source.id;
+      await backend.call('mock/turn',{threadId:source.id,items:[{id:'answer',type:'agentMessage',text:'evidence from '+runtime}]});
+      const turn = await api('/threads/' + encodeURIComponent(threadId) + '/turns', {
+        text: 'hold-tool', attachments, references: [{kind:'session',sourceThreadId:sourceId}], clientMessageId:'reference-'+runtime,
+      });
       assert.equal(turn.status, 200, await turn.clone().text());
+      const nativeThread = (await backend.call('thread/read',{threadId:nativeId,includeTurns:true})).thread as Thread;
+      const nativeTurn = nativeThread.turns![0] as Turn & { additionalContext: Record<string, Obj> };
+      assert.equal(nativeTurn.items[0].clientId,'reference-'+runtime);
+      assert.deepEqual(nativeTurn.items[0].content,backend.inputs.at(-1));
+      assert.equal(nativeTurn.additionalContext['viewer:references'].kind,'application');
+      assert.match(String(nativeTurn.additionalContext['viewer:references'].value),new RegExp('evidence from '+runtime));
+      assert.equal(backend.configuredLaunch.env!.VIEWER_REFERENCES_TOKEN,undefined);
       const input = backend.inputs.at(-1)!;
       if (runtime === 'antigravity') {
         assert.deepEqual(backend.mediaInputTypes, ['pdf', 'audio']);
@@ -116,10 +129,8 @@ test('Viewer MCP serves both runtimes and preserves attachment grants for native
         assert.deepEqual(list.map(a => [a.id, a.read, a.page, a.offset]),
           [[attachments[0], 'viewer_context.read_attachment', 1, undefined], [attachments[1], 'viewer_context.read_attachment', undefined, 0]]);
       }
-      const nativeId = runtime === 'antigravity' ? threadId.slice(4) : threadId;
       for (const [service, tokenKey, tool, args] of [
         ['context', 'VIEWER_CONTEXT_TOKEN', 'read_attachment', { id: attachments[1] }],
-        ['references', 'VIEWER_REFERENCES_TOKEN', 'references_list', {}],
         ['watchdogs', 'VIEWER_WATCHDOG_TOKEN', 'watchdog_list', {}],
       ] as const) {
         const url = app.origin + '/internal/mcp/' + runtime + '/' + service;
@@ -135,13 +146,17 @@ test('Viewer MCP serves both runtimes and preserves attachment grants for native
         assert.equal(init.headers.get('mcp-session-id'), null);
         const { instructions, ...info } = (await init.json()).result;
         assert.deepEqual(info, { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'viewer_' + service, version: '1.0.0' } });
-        if (service !== 'references') assert.equal(typeof instructions, 'string');
+        assert.equal(typeof instructions, 'string');
         const initialized = await request('POST', { method: 'notifications/initialized' });
         assert.equal(initialized.status, 202);
         assert.equal(await initialized.text(), '');
         const list = await request('POST', { id: 2, method: 'tools/list' });
         assert.equal(list.status, 200);
-        assert.ok((await list.json()).result.tools.some((item: Obj) => item.name === tool));
+        const listed = (await list.json()).result.tools as Obj[];
+        assert.ok(listed.some(item => item.name === tool));
+        if (service === 'context') for (const name of ['session_read','session_search']) {
+          assert.deepEqual(listed.find(item=>item.name===name)?.annotations,{readOnlyHint:true});
+        }
 
         const call = (id: string) => request('POST', { id: 3, method: 'tools/call', params: { name: tool, arguments: args, _meta: { threadId: id } } });
         const called = await call(nativeId);
@@ -149,7 +164,21 @@ test('Viewer MCP serves both runtimes and preserves attachment grants for native
         const result = (await called.json()).result;
         assert.equal(result.isError, undefined, JSON.stringify(result));
         const payload = JSON.parse(result.content[0].text);
-        if (service === 'context') assert.equal(payload.content, wav.toString('base64'));
+        if (service === 'context') {
+          assert.equal(payload.content, wav.toString('base64'));
+          const session = async (name:string,args:Obj) => {
+            const response = await request('POST',{id:7,method:'tools/call',params:{name,arguments:args,_meta:{threadId:nativeId}}});
+            const result=(await response.json()).result;
+            assert.equal(result.isError,undefined,JSON.stringify(result));
+            return JSON.parse(result.content[0].text);
+          };
+          const read=await session('session_read',{threadId:sourceId,view:'item',turnIndex:0,itemIndex:0});
+          assert.equal(read.text,'evidence from '+runtime);
+          const search=await session('session_search',{threadId:sourceId,query:'evidence '+runtime});
+          assert.equal(search.totalHits,1);
+          const removed=await fetch(app.origin+'/internal/mcp/'+runtime+'/references',{method:'POST',headers:{Origin:app.origin,Cookie:cookie}});
+          assert.equal(removed.status,404);
+        }
         if (runtime === 'antigravity') assert.deepEqual((await (await call(threadId)).json()).result, result);
         assert.equal((await (await call('unopened')).json()).result.isError, true);
         assert.equal((await request('POST', { id: 4, method: 'ping' }, 'wrong')).status, 401);

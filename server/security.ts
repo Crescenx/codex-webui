@@ -3,8 +3,9 @@ import { constants, linkSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { snapshotLimit } from '../shared/references.ts';
 import type { IncomingMessage } from 'node:http';
+
+const attachmentChunkBytes = 64 * 1024;
 
 export class HttpError extends Error { status: number; constructor(status: number, message: string) { super(message); this.status = status; } }
 export const secret = () => randomBytes(32).toString('base64url');
@@ -138,7 +139,7 @@ export class Uploads {
     if(!Number.isSafeInteger(offset)||offset<0||offset>a.size)throw new HttpError(400,'无效附件偏移');
     const file=await open(a.path,constants.O_RDONLY|constants.O_NOFOLLOW);
     try{
-      const buffer=Buffer.alloc(Math.min(snapshotLimit,a.size-offset));
+      const buffer=Buffer.alloc(Math.min(attachmentChunkBytes,a.size-offset));
       let used=0;
       while(used<buffer.length){
         const {bytesRead}=await file.read(buffer,used,buffer.length-used,offset+used);

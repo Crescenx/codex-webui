@@ -7,7 +7,7 @@ import { serve } from '../server/main.ts';
 import { AppServer } from '../server/adapter.ts';
 import { VaultAssistant } from '../server/vault.ts';
 
-test('plugin and browser share cross-project references; native reads retain target identity, revocation and root checks',async()=>{
+test('plugin and browser share cross-project references within authorized roots',async()=>{
   const dir=await mkdtemp('/tmp/vault-references-'),a=dir+'/a',b=dir+'/b';await mkdir(a);await mkdir(b);
   const adapter=new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
   const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter});
@@ -21,23 +21,26 @@ test('plugin and browser share cross-project references; native reads retain tar
     const source=await create(a),target=await create(a),outside=await create(b,false);
     await adapter.call('mock/turn',{threadId:source,turnId:'src',items:[{id:'message',type:'agentMessage',text:'same-vault record'}]});
     await adapter.call('mock/turn',{threadId:outside,turnId:'src',items:[{id:'message',type:'agentMessage',text:'other-vault private'}]});
-    const route=`/threads/${target}/references`;
-    const snapshot=await req(route,{kind:'snapshot',sourceThreadId:outside,selected:[{turnId:'src',itemId:'message'}]});assert.equal(snapshot.status,200);assert.match(JSON.stringify(await snapshot.json()),/other-vault private/);
-    assert.equal((await req(route,{kind:'session',sourceThreadId:outside})).status,200);
-    const cross=await req(`/threads/${outside}/references`,{kind:'session',sourceThreadId:source});assert.equal(cross.status,200);const crossRef=(await cross.json()).reference;
-    assert.equal((await req(`/threads/${outside}/turns`,{text:'use the idea in this project',attachments:[],references:[crossRef.id],clientMessageId:'project-send'},false)).status,200);
-    assert.match(JSON.stringify(await adapter.call('mock/references',{threadId:outside,name:'session_read',arguments:{referenceId:crossRef.id,mode:'items'}})),/same-vault record/);
-    await assert.rejects(adapter.call('mock/references',{threadId:target,name:'session_read',arguments:{referenceId:crossRef.id,mode:'items'}}),/引用不存在|不属于/);
-    const made=await req(route,{kind:'session',sourceThreadId:source});assert.equal(made.status,200);const {reference}=await made.json();
-    assert.equal((await req(`/threads/${target}/turns`,{text:'inspect source',attachments:[],references:[reference.id],clientMessageId:'vault-send'})).status,200);
-    const read=()=>adapter.call('mock/references',{threadId:target,name:'session_read',arguments:{referenceId:reference.id,mode:'items'}});
-    assert.match(JSON.stringify(await read()),/same-vault record/);
+    const search=await req('/threads/search?q=record&cwd='+encodeURIComponent(a));
+    assert.equal(search.status,200);
+    const send=async(target:string,sourceThreadId:string,clientMessageId:string,plugin=true)=>req(`/threads/${target}/turns`,{
+      text:'inspect source',attachments:[],references:[{kind:'session',sourceThreadId}],clientMessageId,
+    },plugin);
+    assert.equal((await send(outside,source,'project-send',false)).status,200);
+    const read=(threadId:string,sourceId:string)=>adapter.call('mock/context',{threadId,name:'session_read',arguments:{threadId:sourceId}});
+    assert.match(JSON.stringify(await read(outside,source)),/same-vault record/);
+    assert.match(JSON.stringify(await read(target,outside)),/other-vault private/);
     const state=new VaultAssistant(dir+'/data');state.bind(source,'b');state.close();
-    assert.match(JSON.stringify(await read()),/same-vault record/,'origin metadata does not change reference authorization');
-    assert.equal((await req(`/threads/${target}/references/${reference.id}`,{action:'revoke'})).status,200);
-    await assert.rejects(read(),/读取授权/);
-    const hidden=await adapter.call('thread/start',{cwd:'/etc'});const hiddenId=(hidden.thread as {id:string}).id;
-    assert.equal((await req(route,{kind:'session',sourceThreadId:hiddenId})).status,403);
+    assert.match(JSON.stringify(await read(target,source)),/same-vault record/,'origin metadata does not change reference authorization');
+    const hidden=(await adapter.call('thread/start',{cwd:'/etc'})).thread as {id:string};
+    assert.equal((await send(target,hidden.id,'outside-root')).status,403);
+    await assert.rejects(read(target,hidden.id),/未在 --root/);
+    assert.equal((await send(target,outside,'vault-send')).status,200);
+    const turn=await adapter.call('thread/read',{threadId:target,includeTurns:true});
+    assert.match(JSON.stringify(turn),/viewer:references/);
+    const {thread}=await (await req('/threads/'+target)).json();
+    assert.equal(thread.turnReferences[0].messageId,'vault-send');
+    assert.equal(thread.turnReferences[0].references[0].sourceThreadId,outside);
     assert.equal((await req('/threads/'+target)).status,200,'old plugin reads are unchanged');
   }finally{await app.stop();await rm(dir,{recursive:true,force:true});}
 });

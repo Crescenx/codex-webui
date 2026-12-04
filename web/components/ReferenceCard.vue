@@ -1,22 +1,49 @@
 <script setup lang="ts">
+import { computed, ref, useId } from 'vue';
 import type { DeepReadonly } from 'vue';
-import type { ConversationReference } from '../../shared/references.ts';
+import type { DraftReference, ReferencePosition, TurnReferenceItem } from '../../shared/references.ts';
+import { shortDirectory } from '../references.ts';
 import { useViewer } from '../store.ts';
-defineProps<{ reference: DeepReadonly<ConversationReference>; removable?: boolean }>();
-const emit=defineEmits<{remove:[]}>(), store=useViewer();
+
+const props = defineProps<{ reference: DeepReadonly<DraftReference | TurnReferenceItem>; removable?: boolean }>();
+const emit = defineEmits<{ remove: []; removeEntry: [position: ReferencePosition]; toggle: [] }>();
+const store = useViewer(), expanded = ref(false), entriesId = useId();
+const entries = computed(() => props.reference.kind === 'session' ? [] : props.reference.entries || []);
+const badge = computed(() => {
+  const ref = props.reference;
+  if (ref.kind === 'session') return 'Session';
+  const count = ('excerptCount' in ref ? ref.excerptCount : undefined) ?? ('selected' in ref ? ref.selected?.length : undefined) ?? entries.value.length;
+  return `片段 · ${count} 条`;
+});
+const roles = { user: '用户', assistant: '回复', tool: '工具', reasoning: '推理' };
+function toggle() { expanded.value = !expanded.value; emit('toggle'); }
 </script>
+
 <template>
-  <details class="conversation-reference">
-    <summary><strong>{{ reference.kind==='snapshot'?'聊天记录':'Session 引用' }}</strong> · {{ reference.title }} <span class="subtle">{{ reference.revoked?'已撤销':reference.kind==='snapshot'?`${reference.entries?.length || 0} 条 · 固定内容`:reference.active?'持续只读 · 可读取最新历史':'发送后授权读取' }}</span></summary>
-    <div class="reference-body">
-      <p class="subtle">{{ reference.kind==='snapshot'?'仅包含选中的文字及工具记录；图片和文件未附带实体，也未授予原会话访问权限。':'AI 按需检索和阅读最新已结束记录；不会自动把整段历史加入上下文。' }}</p>
-      <button type="button" class="quiet" @click="store.jumpToReference(reference.sourceThreadId,reference.entries?.[0]).catch(store.report)">查看来源</button>
-      <button v-if="removable" type="button" class="quiet" @click="emit('remove')">从草稿移除</button>
-      <div v-for="entry in reference.entries || []" :key="entry.turnId+':'+entry.itemId" class="reference-entry"><small>{{ entry.role }} · {{ entry.type }} <span v-if="entry.status">· {{ entry.status }}</span></small><pre>{{ entry.text }}</pre></div>
+  <div class="conversation-reference">
+    <div class="reference-summary">
+      <button v-if="entries.length" type="button" class="quiet reference-label" :aria-expanded="expanded" :aria-controls="entriesId" @click="toggle">
+        <span aria-hidden="true" class="reference-chevron">{{ expanded ? '▾' : '▸' }}</span>
+        <span class="reference-badge">{{ badge }}</span>
+        <span class="reference-title" :title="reference.title">{{ reference.title }}</span>
+        <span v-if="reference.cwd" class="reference-directory" :title="reference.cwd">{{ shortDirectory(reference.cwd) }}</span>
+      </button>
+      <div v-else class="reference-label">
+        <span class="reference-badge">{{ badge }}</span>
+        <span class="reference-title" :title="reference.title">{{ reference.title }}</span>
+        <span v-if="reference.cwd" class="reference-directory" :title="reference.cwd">{{ shortDirectory(reference.cwd) }}</span>
+      </div>
+      <button v-if="reference.sourceThreadId" type="button" class="quiet reference-source" @click="store.jumpToReference(reference.sourceThreadId, entries[0]).catch(store.report)">查看来源</button>
+      <button v-if="removable" type="button" class="quiet reference-remove" :aria-label="'移除引用 ' + reference.title" @click="emit('remove')">×</button>
     </div>
-  </details>
+    <div v-if="expanded && entries.length" :id="entriesId" class="reference-body">
+      <div v-for="entry in entries" :key="entry.turnId + ':' + entry.itemId" class="reference-entry">
+        <header>
+          <small>{{ roles[entry.role] }} <span v-if="entry.status">· {{ entry.status }}</span></small>
+          <button v-if="removable" type="button" class="quiet" @click="emit('removeEntry', entry)">移除此条</button>
+        </header>
+        <pre>{{ entry.text }}</pre>
+      </div>
+    </div>
+  </div>
 </template>
-<style scoped>
-.conversation-reference{border:1px solid var(--line,#d9d1c4);border-radius:8px;padding:8px 12px;margin:6px 0;text-align:left;overflow-wrap:anywhere}
-summary{cursor:pointer}summary strong{font-weight:600}.reference-body{max-height:360px;overflow:auto}.reference-entry{border-top:1px solid var(--line,#d9d1c4);padding-top:8px;margin-top:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.6}small{color:var(--muted,#746c60)}
-</style>
