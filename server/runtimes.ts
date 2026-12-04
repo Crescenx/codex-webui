@@ -84,7 +84,9 @@ export class RuntimeServers extends AppServer {
         if(n.method==='native/event')return; // Raw diagnostics stay in the provider journal.
         const params=this.output(n.params,runtime);
         if(runtime==='antigravity'&&n.method==='account/rateLimits/updated'){
-          params.rateLimitsByLimitId=antigravityQuotaBuckets(params);
+          const buckets=antigravityQuotaBuckets(params);
+          params.rateLimitsByLimitId=buckets;
+          if(!Object.keys(buckets).length)params.runtimeId=runtime;
           delete params.rateLimits;delete params.rateLimitResetCredits;
         }
         if(n.method==='serverRequest/resolved')for(const [key,r] of this.requests)if(r.runtime===runtime&&r.id===params.requestId){params.requestId=key;this.requests.delete(key);break;}
@@ -263,6 +265,18 @@ export class RuntimeServers extends AppServer {
     finally{clearTimeout(timer);}
   }
   override async call(method:string,params:Obj={}):Promise<Obj>{
+    if(method==='account/rateLimits/claimBankedReset'){
+      try { return await this.routed(method,params,'antigravity'); }
+      finally {
+        // A refresh after a claim needs a quota snapshot taken after the mutation.
+        const key=JSON.stringify(['antigravity','account/rateLimits/read',{}]);
+        this.catalogReads.delete(key);
+        this.lateCatalogResults.delete(key);
+      }
+    }
+    if(method==='model/respond' && (params.runtimeId==='antigravity' || runtimeForModel(params.model)==='antigravity')){
+      return this.routed(method,params,'antigravity');
+    }
     if(method==='account/rateLimits/read'&&!params.runtimeId&&!params.threadId){
       if(!this.google)return this.routed(method,params,'codex');
       const [c,g]=await Promise.allSettled([this.catalogRead(method,params,'codex'),this.catalogRead(method,{},'antigravity')]);
@@ -271,7 +285,9 @@ export class RuntimeServers extends AppServer {
       for(const [id,result] of [['codex',c],['antigravity',g]] as const)if(result.status==='rejected')runtimeErrors[id]=result.reason instanceof Error?result.reason.message:String(result.reason);
       const original=codex.rateLimitsByLimitId as Obj|null|undefined,primary=codex.rateLimits as Obj|undefined;
       // Only merge the provider-owned buckets; never replace Codex credits or limits.
-      return {...codex,runtimeErrors,rateLimitsByLimitId:{...(!original&&primary?{[String(primary.limitId||'codex')]:primary}:original||{}),
+      return {...codex,runtimeErrors,
+        ...(Array.isArray(google.bankedResets)&&google.bankedResets.length?{bankedResets:google.bankedResets}:{}),
+        rateLimitsByLimitId:{...(!original&&primary?{[String(primary.limitId||'codex')]:primary}:original||{}),
         ...antigravityQuotaBuckets(google)}};
     }
     if(method==='model/list'){

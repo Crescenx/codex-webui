@@ -135,13 +135,13 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   const agyBinary=process.env.VIEWER_AGY_BINARY || ['release/antigravity-app-server','debug/antigravity-app-server','debug/antigravity-harness'].map(p=>fileURLToPath(new URL('../../antigravity-acp-exoskeleton/target/'+p,import.meta.url))).find(existsSync);
   const agyHome=path.join(options.dataDir,'antigravity-app-server');
   const corePath=(version:string)=>path.join(os.homedir(),'.local/opt/antigravity-app',version,'language_server');
-  const agyCore=process.env.AGY_APP_CORE_BINARY || ['2.35.2','2.33.0'].map(corePath).find(existsSync) || corePath('2.35.2');
+  const agyCore=process.env.AGY_APP_CORE_BINARY || ['2.38.0','2.35.2','2.33.0'].map(corePath).find(existsSync) || corePath('2.38.0');
   const google=options.antigravity || (options.antigravity!==false&&!options.adapter&&agyBinary?new AppServer({command:agyBinary,args:[],cwd:roots[0],env:{...process.env,AGY_VIEWER_IMAGE_ROOT:uploads.root,AGY_APP_SERVER_HOME:agyHome,AGY_APP_CORE_BINARY:agyCore,AGY_APP_AUTH_HOME:process.env.AGY_APP_AUTH_HOME||path.join(agyHome,'app-auth')}}):undefined);
   const adapter = new RuntimeServers(options.adapter || new AppServer({ cwd: roots[0] }),google);
   const installedPeers=path.join(os.homedir(),'.local','libexec','peer-bridge','viewer-peers.mjs');
   const peerModule=options.peerModule || process.env.VIEWER_PEER_MODULE || (existsSync(installedPeers)?installedPeers:fileURLToPath(new URL('../../antigravity-acp-exoskeleton/examples/viewer-peers.mjs',import.meta.url)));
   if(google && (options.peerModule || !options.adapter && (process.env.VIEWER_PEER_MODULE || existsSync(peerModule)))) await adapter.enablePeers(peerModule,options.dataDir);
-  let resettingUsage = false;
+  let resettingUsage = false, claimingBankedReset = false;
   const codexHome = options.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const vaults = new VaultAssistant(options.dataDir);
   for (const v of vaults.all()) if (!roots.includes(v.root)) roots.push(v.root);
@@ -1360,6 +1360,18 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         if (!['reset', 'nothingToReset', 'noCredit', 'alreadyRedeemed'].includes(String(result.outcome))) throw new HttpError(502, '未能确认额度重置结果');
         return json(res, { outcome: result.outcome });
       } finally { resettingUsage = false; publish('viewer/usageChanged'); }
+    }
+    if (p === '/api/usage/claim-banked-reset' && req.method === 'POST') {
+      const b = await body(req);
+      if (b.confirm !== true || typeof b.resetId !== 'string' || !b.resetId.trim() ||
+          typeof b.requestId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(b.requestId))
+        throw new HttpError(400, '请确认重置券并提供有效的请求 ID');
+      if (claimingBankedReset) throw new HttpError(409, '额度重置正在处理，请稍候再核对');
+      claimingBankedReset = true;
+      try {
+        const result = await adapter.call('account/rateLimits/claimBankedReset', { runtimeId: 'antigravity', resetId: b.resetId, requestId: b.requestId });
+        return json(res, usageFrom(result));
+      } finally { claimingBankedReset = false; publish('viewer/usageChanged'); }
     }
     if(p==='/api/thread-options' && req.method==='GET') {
       const cwd=await directory(string(url.searchParams.get('cwd')),roots),runtime=url.searchParams.get('runtimeId') || 'codex';

@@ -19,6 +19,8 @@ type UploadTask = { id: string; file: File; status: 'pending' | 'uploading' | 'f
 type Draft = { text: string; attachments: Attachment[]; uploads: UploadTask[]; skills: Skill[]; references: ConversationReference[]; referenceSubmission?: {id:string;signature:string}; queued: QueuedMessage[]; answers: Record<string, string[]>; desired?: Settings; dirty: boolean; catalog: Catalog; loading: boolean; extrasLoading: boolean; sending: boolean; stopping: boolean; uploading: boolean; goalSaving: boolean; switching?:Settings; uncertain: boolean; error: string; readError: string };
 type ReloadDraft = Pick<Draft, 'text' | 'attachments' | 'skills' | 'references' | 'referenceSubmission' | 'queued' | 'answers' | 'desired' | 'dirty' | 'uncertain'>;
 const reloadKey = 'viewer-restart-drafts-v1';
+const bankedResetKey = 'viewer-banked-reset-request';
+type BankedResetRequest = { resetId: string; requestId: string };
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 const uncertainOutcome = (error: unknown) => /timed out|中断尚未确认|结果未知/i.test(message(error));
 const streamingMethods = new Set([
@@ -50,6 +52,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     runtimes: [] as RuntimeState[], permissionSaving: '', permissionRevision:0, modelPolicyRevision:0,
     listLoading: false, moreLoading: false, listError: '',
     usage: { weekly: null, resetCount: null } as Usage, usageError: '', usageResetPending: false, usageResetKey: read<string>('viewer-usage-reset-key', ''),
+    bankedResetPending: false, bankedResetRequest: read<BankedResetRequest | null>(bankedResetKey, null),
     watchdogs: [] as Watchdog[], watchdogError: '', watchdogTimeZone: '', targetTurn: '', targetItem: '',
     selectedAgentId: '', agentsVisible: false, agentsLoading: false, agentsStopping: false, agentLoading: false, agentsError: '', agentError: '',
   });
@@ -305,7 +308,11 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
         const usage = await client.request<Usage>('/usage', undefined, job.signal);
         if (job.valid()) {
           if (revision !== usageRevision) { usage.weekly = state.usage.weekly; delete usage.errors?.codex; }
-          if (googleRevision !== googleUsageRevision) { usage.antigravity = state.usage.antigravity; delete usage.errors?.antigravity; }
+          if (googleRevision !== googleUsageRevision) {
+            usage.antigravity = state.usage.antigravity;
+            usage.bankedResets = state.usage.bankedResets;
+            delete usage.errors?.antigravity;
+          }
           state.usage = usage; state.usageError = '';
         }
       } catch (e) { if (job.valid()) { state.usage = { weekly: null, resetCount: null }; state.usageError = '额度暂不可用：' + message(e); } }
@@ -326,6 +333,28 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     } finally {
       if (alive) await loadUsage(true);
       state.usageResetPending = false;
+    }
+  }
+  async function claimBankedReset(resetId: string) {
+    if (!alive || state.bankedResetPending || state.restarting || state.restartPending || state.connection !== '已连接') return false;
+    const previous = state.bankedResetRequest ?? read<BankedResetRequest | null>(bankedResetKey, null);
+    if (previous && previous.resetId !== resetId) {
+      state.bankedResetRequest = previous;
+      throw new Error('请先重试尚未确认的重置请求');
+    }
+    state.bankedResetPending = true;
+    try {
+      const request = previous ?? { resetId, requestId: crypto.randomUUID() };
+      try { storage.setItem(bankedResetKey, JSON.stringify(request)); }
+      catch { throw new Error('无法保存重置请求，请允许浏览器存储后重试'); }
+      state.bankedResetRequest = request;
+      await client.request<Usage>('/usage/claim-banked-reset', { confirm: true, ...request });
+      state.bankedResetRequest = null;
+      save(bankedResetKey, undefined);
+      return true;
+    } finally {
+      if (alive) await loadUsage(true);
+      state.bankedResetPending = false;
     }
   }
   async function loadSubagents(changed = false) {
@@ -666,7 +695,12 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if (n.method === 'account/rateLimits/updated') {
       const usage = usageFrom(n.params);
       if (usage.weekly) { state.usage.weekly = usage.weekly; delete state.usage.errors?.codex; ++usageRevision; }
-      if (usage.antigravity) { state.usage.antigravity = usage.antigravity; delete state.usage.errors?.antigravity; ++googleUsageRevision; }
+      if (usage.antigravity || n.params.runtimeId === 'antigravity' || usage.bankedResets) {
+        if (usage.antigravity) state.usage.antigravity = usage.antigravity;
+        state.usage.bankedResets = usage.bankedResets;
+        delete state.usage.errors?.antigravity;
+        ++googleUsageRevision;
+      }
       return;
     }
     if(n.method==='viewer/threadArchived' || n.method==='thread/archived'){if(typeof n.params.threadId==='string')removeThread(n.params.threadId);return;}
@@ -1055,7 +1089,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     createReference: (target:string,sourceThreadId:string,kind:'snapshot'|'session',selected?:ReferencePosition[])=>client.request<{reference:ConversationReference}>(`/threads/${encodeURIComponent(target)}/references`,{sourceThreadId,kind,selected}),
     state: readonly(state), current: computed(() => current.value && readonly(current.value)), draft: computed(() => draft.value && readonly(draft.value)),
     threads: computed(() => readonly(threads.value)), approvals: computed(() => readonly(approvals.value)), active, canSend, contextBlocked,
-    start, dispose, receive, archiveThread, selectThread, loadThreads, loadControls, loadUsage, resetUsage, resync, report, toast, setText, setAnswer, questionResponse, setSettings, selectModel, modelPreset, saveGoal, refreshGoal: () => openThread(state.currentId), toggleSkill, removeAttachment, addFiles, retryUpload, removeUpload, send, dismissQueued, reply, setSkillEnabled, createThread, rename,
+    start, dispose, receive, archiveThread, selectThread, loadThreads, loadControls, loadUsage, resetUsage, claimBankedReset, resync, report, toast, setText, setAnswer, questionResponse, setSettings, selectModel, modelPreset, saveGoal, refreshGoal: () => openThread(state.currentId), toggleSkill, removeAttachment, addFiles, retryUpload, removeUpload, send, dismissQueued, reply, setSkillEnabled, createThread, rename,
     status,
     agents, runningSubagents, selectedAgent: computed(() => selectedAgent.value && readonly(selectedAgent.value)), loadSubagents, loadAgent, selectAgent, setAgentsVisible, stopSubagents,
     loadWatchdogs, saveWatchdog, controlWatchdog, jumpToRun,

@@ -1588,6 +1588,8 @@ dialog.workspace-dialog { padding: 0; overflow: hidden; }
 dialog.workspace-dialog[open], #skills-dialog[open] { display: flex; flex-direction: column; }
 .workspace-dialog > form { display: flex; flex-direction: column; min-height: 0; }
 .workspace-dialog .dialog-actions { flex: 0 0 auto; margin: 0; padding: 14px 24px; border-top: 1px solid var(--border-subtle); background: var(--bg-sidebar); }
+.banked-reset-list { margin: 0; padding: 0; list-style: none; }
+.banked-reset-list li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
 #skills-dialog { width: 760px; height: min(760px, 88dvh); padding: 0; overflow: hidden; }
 .skills-search { padding: 12px 24px 0; flex: 0 0 auto; }
 #skill-search { width: 100%; }

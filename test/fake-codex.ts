@@ -69,6 +69,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if (m.method === 'mcpServerStatus/list')return reply({data:process.env.VIEWER_FAKE_NO_REFERENCES?[]:[{name:'viewer_references',tools:Object.fromEntries(referenceTools.map(t=>[t.name,t]))}],nextCursor:null});
   if (m.method === 'account/rateLimits/read') return reply({ rateLimits: { limitId: 'codex', secondary: { usedPercent: 27, windowDurationMins: 10080, resetsAt: 1900000000 } }, rateLimitResetCredits: { availableCount: 2, credits: [] } });
+  if (m.method === 'model/respond') return send({ id: m.id, error: { code: -32601, message: 'Method not found' } });
   if(m.method==='model/list')return reply({data:(process.env.VIEWER_FAKE_MODELS||'mock,mock-fast').split(',').map(model=>({model,displayName:model,supportsExperimentalContext:model==='mock',defaultReasoningEffort:'medium',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'medium'},{reasoningEffort:'high'}],serviceTiers:model==='mock'?[{id:'priority',name:'Fast',description:'2x speed, increased usage'}]:[],defaultServiceTier:null})),nextCursor:null});
   if(m.method==='collaborationMode/list')return reply({data:[{mode:'default',name:'Default'},{mode:'plan',name:'Plan'}]});
   if(m.method==='skills/list')return reply({data:p.cwds.map((cwd:string)=>({cwd,skills:[{name:'sample-skill',path:'/mock/skills/sample/SKILL.md',description:'A test skill',enabled}],errors:[]}))});

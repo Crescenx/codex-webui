@@ -97,3 +97,83 @@ test('unobtrusive usage restores context, streams account quota and fits widescr
     await expect(bar).toContainText('Resets 2');
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
 });
+
+test('Antigravity shows workflow approvals and retries an unconfirmed banked reset after reload', async ({ page }) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'viewer-banked-reset-'));
+  const make = () => new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
+  const google = make(), call = google.call.bind(google);
+  const requests: unknown[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let spent = false;
+  const quota = () => ({
+    rateLimitsByLimitId: { 'antigravity-google': { primary: { usedPercent: spent ? 0 : 99, windowDurationMins: 300 } } },
+    ...(spent ? {} : { bankedResets: [
+      { resetId: 'weekly', displayLabel: '周额度', remainingCount: 1, expireTime: '2026-12-31T00:00:00Z', bucketIds: ['google-weekly'], claimable: true },
+      { resetId: 'manager', ineligibleReason: 'PLAN_MANAGER_ONLY', claimable: false },
+      { resetId: 'threshold', ineligibleReason: 'USAGE_BELOW_THRESHOLD', claimable: false, expireTime: 'invalid' },
+    ] }),
+  });
+  google.call = async (method, params = {}) => {
+    if (method === 'account/rateLimits/read') return quota();
+    if (method !== 'account/rateLimits/claimBankedReset') return call(method, params);
+    requests.push(params);
+    if (!spent) {
+      await held;
+      spent = true;
+      google.emit('notice', { method: 'account/rateLimits/updated', params: quota() });
+      throw new Error('领取响应丢失');
+    }
+    return quota();
+  };
+  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter: make(), antigravity: google });
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(app.launchUrl);
+    await expect(page.locator('#claim-banked-reset')).toHaveCount(0);
+    const response = await page.request.post(app.origin + '/api/threads', {
+      headers: { origin: app.origin }, data: { cwd: dir, model: 'antigravity/mock' },
+    });
+    expect(response.ok()).toBe(true);
+    const { thread } = await response.json();
+    await page.goto(app.origin + '/#' + thread.id);
+    await expect(page.locator('#send')).toBeEnabled();
+    google.emit('request', { id: 'workflow-approval', method: 'item/commandExecution/requestApproval', params: {
+      threadId: thread.nativeSessionId, command: 'git status', reason: '检查工作区', availableDecisions: ['accept', 'decline'],
+      native: { workflowCall: { toolName: 'run_workflow', workflowDescription: 'Review workflow', callIndex: 0 }, toolArgs: { invokedBy: 'workflow' } },
+    } });
+    await expect(page.locator('.approval')).toContainText('run_workflow · 调用 #0 · Review workflow · 发起者：workflow');
+
+    const action = page.locator('#claim-banked-reset'), dialog = page.getByRole('dialog', { name: '使用重置券' });
+    await action.click();
+    await expect(dialog.getByRole('button', { name: '取消' })).toBeFocused();
+    await expect(dialog).toContainText('剩余 1 张');
+    await expect(dialog).toContainText('到期时间');
+    await expect(dialog).toContainText('google-weekly');
+    await expect(dialog).toContainText('仅限方案管理员领取');
+    await expect(dialog).toContainText('当前用量尚未达到重置阈值');
+    await expect(dialog).not.toContainText('Invalid Date');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    expect(requests).toEqual([]);
+
+    await action.click();
+    await dialog.getByRole('button', { name: '确认使用 周额度' }).click();
+    await expect(dialog.getByRole('status')).toContainText('正在提交');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeVisible();
+    const key = 'viewer-banked-reset-request';
+    const stored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)!), key);
+    expect(stored).toEqual({ resetId: 'weekly', requestId: expect.stringMatching(/^[a-f0-9-]{36}$/) });
+    release();
+    await expect(dialog.getByRole('alert')).toContainText('领取响应丢失');
+    await page.reload();
+    await action.click();
+    await dialog.getByRole('button', { name: '重试本次重置' }).click();
+    await expect(dialog.getByRole('status')).toContainText('重置请求已确认');
+    expect(requests).toEqual([stored, stored]);
+    expect(await page.evaluate(key => localStorage.getItem(key), key)).toBeNull();
+    await dialog.getByRole('button', { name: '关闭' }).click();
+    await expect(action).toHaveCount(0);
+  } finally { release(); await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});

@@ -14,6 +14,19 @@ async function reply(decision: string, values: Record<string, unknown>) {
 }
 const choices = computed(() => approvalChoices(props.request));
 const subagentLabel = computed(() => [props.request.subagent?.runtimeId, props.request.subagent?.model, props.request.subagent?.workflow?'Workflow':null].filter(Boolean).join(' · '));
+const workflowContext = computed(() => {
+  const native = props.request.params.native as {
+    workflowCall?: { toolName?: string; workflowDescription?: string; callIndex?: number };
+    toolArgs?: { invokedBy?: string };
+  } | undefined;
+  const call = native?.workflowCall, invoker = native?.toolArgs?.invokedBy;
+  return [
+    call?.toolName,
+    typeof call?.callIndex === 'number' ? `调用 #${call.callIndex}` : '',
+    call?.workflowDescription,
+    invoker ? `发起者：${invoker}` : '',
+  ].filter(Boolean).join(' · ');
+});
 const lasting = computed(() => choices.value.filter(c => c.description));
 const network = computed(() => props.request.params.networkApprovalContext as { host: string; protocol: string } | undefined);
 const question = computed(() => props.request.method === 'item/tool/requestUserInput');
@@ -28,6 +41,7 @@ const submitted = () => elicitation.value ? Object.fromEntries(Object.entries(fo
   <article class="approval" :class="{ windows: request.windows }">
     <p v-if="request.subagent" class="approval-subagent">来自子代理：<strong>{{ request.subagent.role || request.subagent.threadId }}</strong><span v-if="subagentLabel" class="subtle"> · {{ subagentLabel }}</span></p>
     <strong>{{ elicitation ? `${request.params.serverName} 需要你的输入` : question ? 'Codex 需要你的输入' : network ? '请求网络访问' : request.windows ? '可能涉及 Windows' : '请求授权' }}</strong>
+    <p v-if="workflowContext" class="approval-subagent">工作流：{{ workflowContext }}</p>
     <p v-if="!question && !elicitation" class="approval-reason">申请原因：{{ request.params.reason || 'Codex 未提供具体原因，请查看下方操作范围。' }}</p>
     <template v-if="elicitation">
       <p>{{ request.params.message }}</p>

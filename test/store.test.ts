@@ -759,6 +759,59 @@ test('Google quotas survive conversion and newer events without changing Codex a
   } finally {h.store.dispose();}
 });
 
+test('banked reset notices supersede stale reads and clear only on Antigravity updates', async () => {
+  const h = setup();
+  try {
+    await tick();
+    h.held.add('/usage');
+    const read = h.store.loadUsage();
+    const reset = { resetId: 'weekly', remainingCount: 1 };
+    h.emit({ method: 'account/rateLimits/updated', params: { runtimeId: 'antigravity', bankedResets: [reset] }, seq: 1 });
+    h.pending.at(-1)!.job.resolve({ weekly: null, resetCount: 2 });
+    await read;
+    assert.deepEqual(h.store.state.usage.bankedResets, [reset]);
+    h.emit({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex' } }, seq: 2 });
+    assert.deepEqual(h.store.state.usage.bankedResets, [reset]);
+    const stale = h.store.loadUsage();
+    h.emit({ method: 'account/rateLimits/updated', params: { rateLimitsByLimitId: { 'antigravity-google': {} } }, seq: 3 });
+    h.pending.at(-1)!.job.resolve({ weekly: null, resetCount: 2, bankedResets: [reset] });
+    await stale;
+    assert.equal(h.store.state.usage.bankedResets, undefined);
+  } finally { h.store.dispose(); }
+});
+
+test('banked reset retries reuse the request saved before dispatch across store reloads', async () => {
+  const h = setup();
+  const key = 'viewer-banked-reset-request';
+  let saved: { resetId: string; requestId: string };
+  try {
+    await tick();
+    const claim = h.store.claimBankedReset('weekly');
+    saved = JSON.parse(h.saved.get(key)!);
+    assert.equal(saved.resetId, 'weekly');
+    assert.match(saved.requestId, /^[a-f0-9-]{36}$/);
+    const request = h.pending.at(-1)!;
+    assert.equal(request.path, '/usage/claim-banked-reset');
+    assert.deepEqual(request.data, { confirm: true, ...saved });
+    assert.equal(await h.store.claimBankedReset('weekly'), false);
+    request.job.reject(new Error('lost response'));
+    await assert.rejects(claim, /lost response/);
+    assert.deepEqual(h.store.state.bankedResetRequest, saved);
+  } finally { h.store.dispose(); }
+  const reload = setup(null, { saved: h.saved });
+  try {
+    await tick();
+    await assert.rejects(reload.store.claimBankedReset('other'), /尚未确认/);
+    const retry = reload.store.claimBankedReset('weekly');
+    const request = reload.pending.at(-1)!;
+    assert.deepEqual(request.data, { confirm: true, ...saved });
+    request.job.resolve({ weekly: null, resetCount: null });
+    assert.equal(await retry, true);
+    assert.equal(reload.saved.has(key), false);
+    assert.equal(reload.store.state.bankedResetRequest, null);
+  } finally { reload.store.dispose(); }
+});
+
 test('list refresh repairs status without replacing history or racing live events and snapshots', async () => {
   const h = setup();
   try {

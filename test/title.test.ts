@@ -43,6 +43,10 @@ test('Google titles use the Google worker with isolated storage and no tools', a
   const codex = new AppServer();
   codex.fork = () => {throw Error('Google title must not call Codex');};
   const google = new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+  google.call = async method => {
+    assert.equal(method, 'model/respond');
+    throw Object.assign(new Error('Method not found'), { rpcCode: -32601 });
+  };
   const fork = google.fork.bind(google);
   let state = '', unloaded = false, catalogLoaded = false;
   google.fork = () => {

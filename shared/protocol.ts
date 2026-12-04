@@ -73,7 +73,8 @@ export type TokenCounts = { totalTokens:number; inputTokens?:number; cachedInput
 export type TokenUsage = { last:TokenCounts; total?:TokenCounts; lastScope?:string; modelContextWindow?: number | null };
 export type RateWindow = { usedPercent: number; windowDurationMins?: number | null; resetsAt?: number | null };
 export type QuotaGroup = { primary: RateWindow | null; secondary: RateWindow | null };
-export type Usage = { weekly: RateWindow | null; resetCount: number | null; antigravity?: Record<'google' | 'external', QuotaGroup>; errors?: Record<string, string> };
+export type BankedQuotaReset = { resetId: string; displayLabel?: string; expireTime?: string; claimable?: boolean; ineligibleReason?: string; remainingCount?: number; bucketIds?: string[] };
+export type Usage = { weekly: RateWindow | null; resetCount: number | null; antigravity?: Record<'google' | 'external', QuotaGroup>; errors?: Record<string, string>; bankedResets?: BankedQuotaReset[] };
 export type UsageResetOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'alreadyRedeemed';
 export function usageFrom(result: Obj): Usage {
   const buckets = result.rateLimitsByLimitId as Record<string, Obj> | null | undefined;
@@ -86,8 +87,25 @@ export function usageFrom(result: Obj): Usage {
     return w && w.windowDurationMins === minutes && Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100 ? w : null;
   };
   const group = (id: string): QuotaGroup => ({ primary: window(buckets?.[id]?.primary, 300), secondary: window(buckets?.[id]?.secondary, 10080) });
+  const bankedResets: BankedQuotaReset[] = [];
+  if (Array.isArray(result.bankedResets)) {
+    for (const raw of result.bankedResets) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const { resetId, displayLabel, expireTime, claimable, ineligibleReason, remainingCount, bucketIds } = object(raw);
+      if (typeof resetId !== 'string' || !resetId.trim()) continue;
+      const reset: BankedQuotaReset = { resetId };
+      if (typeof displayLabel === 'string') reset.displayLabel = displayLabel;
+      if (typeof expireTime === 'string') reset.expireTime = expireTime;
+      if (typeof claimable === 'boolean') reset.claimable = claimable;
+      if (typeof ineligibleReason === 'string') reset.ineligibleReason = ineligibleReason;
+      if (typeof remainingCount === 'number' && Number.isInteger(remainingCount) && remainingCount >= 0) reset.remainingCount = remainingCount;
+      if (Array.isArray(bucketIds)) reset.bucketIds = bucketIds.filter((id): id is string => typeof id === 'string');
+      bankedResets.push(reset);
+    }
+  }
   return { weekly: weekly || null, resetCount: typeof count === 'number' && Number.isInteger(count) && count >= 0 ? count : null,
     ...(buckets && ('antigravity-google' in buckets || 'antigravity-external' in buckets) ? { antigravity: { google: group('antigravity-google'), external: group('antigravity-external') } } : {}),
+    ...(bankedResets.length ? { bankedResets } : {}),
     ...(result.runtimeErrors ? { errors: result.runtimeErrors as Record<string, string> } : {}) };
 }
 export type Thread = Partial<ReferenceData> & { nextSettings?:Settings; id: string; cwd: string; readOnly?: boolean; autoReviewFailure?: AutoReviewFailure | null; nativeRuntime?: string; hybrid?: HybridInfo; agentState?: string; model?: string; agentTask?: string; agentWorkflow?: boolean; runtimeId?: RuntimeId; nativeSessionId?: string; capabilities?: RuntimeCapabilities; runtimeError?: string; executionUncertain?: boolean; parentThreadId?: string | null; source?: string | Obj; agentNickname?: string | null; agentRole?: string | null; projectRoot?:string; settings?:Settings; contextManagement?:boolean; approvalsReviewer?:'user'|'auto_review'; name?: string | null; preview?: string; updatedAt?: number; status?: { type: string; activeFlags?: string[] }; turns?: Turn[]; tokenUsage?: TokenUsage; goal?: ThreadGoal | null; goalError?: string };

@@ -47,6 +47,26 @@ const googleGroups = computed(() => [
   { id: 'google', label: 'Google', quota: store.state.usage.antigravity?.google },
   { id: 'external', label: '外部模型', quota: store.state.usage.antigravity?.external },
 ]);
+const bankedDialog = ref<HTMLDialogElement>(), bankedError = ref(''), bankedSuccess = ref(false);
+const bankedResets = computed(() => store.state.usage.bankedResets ?? []);
+const bankedRequest = computed(() => store.state.bankedResetRequest);
+const bankedDisabled = computed(() => unavailable.value || store.state.bankedResetPending || bankedSuccess.value || codexAccount.value);
+const reasonLabels: Record<string, string> = {
+  USAGE_BELOW_THRESHOLD: '当前用量尚未达到重置阈值',
+  PLAN_MANAGER_ONLY: '仅限方案管理员领取',
+};
+const expiry = (time?: string) => time && Number.isFinite(Date.parse(time)) ? new Date(time).toLocaleString() : '';
+function showBankedReset() {
+  bankedError.value = '';
+  bankedSuccess.value = false;
+  bankedDialog.value?.showModal();
+}
+async function claim(resetId: string) {
+  if (bankedDisabled.value) return;
+  bankedError.value = '';
+  try { bankedSuccess.value = await store.claimBankedReset(resetId); }
+  catch (e) { bankedError.value = e instanceof Error ? e.message : String(e); }
+}
 const quotaTitle = (w: RateWindow | null | undefined) => w
   ? '账户额度剩余' + (typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) ? ' · 恢复时间：' + new Date(w.resetsAt * 1000).toLocaleString() : '')
   : '账户未提供此窗口额度';
@@ -67,6 +87,10 @@ const weeklyTitle = computed(() => {
         · <span :title="quotaTitle(group.quota?.secondary)">7d 剩余 <b>{{ group.quota?.secondary ? percent(group.quota.secondary.usedPercent) : '—' }}</b></span>
       </span>
       <button id="refresh-google-usage" class="quiet" :disabled="refreshing || unavailable" @click="refreshUsage">{{ refreshing ? '刷新中…' : '刷新额度' }}</button>
+      <template v-if="bankedResets.length || bankedRequest">
+        <span>重置券 <b>{{ bankedResets.length || '待确认' }}</b></span>
+        <button id="claim-banked-reset" class="quiet" :disabled="unavailable || store.state.bankedResetPending" @click="showBankedReset">重置额度</button>
+      </template>
     </template>
     <span v-if="quotaError" role="status" :title="quotaError">额度暂不可用：{{ quotaError }}</span>
     <span v-if="codexAccount" :title="store.state.usageError || '剩余可用额度重置次数'">Resets <b>{{ store.state.usage.resetCount ?? '—' }}</b></span>
@@ -84,6 +108,34 @@ const weeklyTitle = computed(() => {
     </div><div class="dialog-actions">
       <button id="usage-reset-cancel" class="quiet" autofocus :disabled="store.state.usageResetPending" @click="dialog?.close()">{{ result ? '关闭' : '取消' }}</button>
       <button v-if="!result" id="usage-reset-confirm" class="primary" :disabled="!canReset" @click="reset">{{ store.state.usageResetPending ? '正在重置…' : store.state.usageResetKey ? '重试本次重置' : '确认使用 1 张重置卡' }}</button>
+    </div>
+  </dialog>
+  <dialog id="banked-reset-dialog" class="workspace-dialog" ref="bankedDialog" aria-labelledby="banked-reset-title" aria-describedby="banked-reset-description" @cancel="store.state.bankedResetPending && $event.preventDefault()">
+    <header class="dialog-header"><h2 id="banked-reset-title">使用重置券</h2></header>
+    <div class="dialog-body">
+      <p id="banked-reset-description">确认使用重置券后，Antigravity 将重置该券适用的账户额度。</p>
+      <ul v-if="bankedResets.length" class="banked-reset-list">
+        <li v-for="reset in bankedResets" :key="reset.resetId">
+          <div>
+            <strong>{{ reset.displayLabel || reset.resetId }}</strong>
+            <div v-if="reset.remainingCount !== undefined" class="subtle">剩余 {{ reset.remainingCount }} 张</div>
+            <div v-if="expiry(reset.expireTime)" class="subtle">到期时间：{{ expiry(reset.expireTime) }}</div>
+            <div v-if="reset.bucketIds?.length" class="subtle">适用额度：{{ reset.bucketIds.join('、') }}</div>
+            <div v-if="reset.ineligibleReason" class="subtle">{{ Object.hasOwn(reasonLabels, reset.ineligibleReason) ? reasonLabels[reset.ineligibleReason] : reset.ineligibleReason }}</div>
+          </div>
+          <button v-if="reset.claimable && !bankedRequest && !bankedSuccess" class="primary" :disabled="bankedDisabled"
+            :aria-label="'确认使用 ' + (reset.displayLabel || reset.resetId)" @click="claim(reset.resetId)">确认使用</button>
+        </li>
+      </ul>
+      <p v-if="store.state.bankedResetPending" role="status">正在提交重置请求并核对额度…</p>
+      <p v-else-if="bankedRequest" class="subtle">上次请求尚未确认，重试将沿用同一次请求。</p>
+      <p v-else-if="!bankedResets.length && !bankedSuccess">当前没有可用的重置券。</p>
+      <p v-if="bankedError" role="alert">{{ bankedError }}</p>
+      <p v-if="bankedSuccess" role="status">重置请求已确认。</p>
+    </div>
+    <div class="dialog-actions">
+      <button class="quiet" autofocus :disabled="store.state.bankedResetPending" @click="bankedDialog?.close()">{{ bankedSuccess ? '关闭' : '取消' }}</button>
+      <button v-if="bankedRequest && !bankedSuccess" class="primary" :disabled="bankedDisabled" @click="claim(bankedRequest.resetId)">重试本次重置</button>
     </div>
   </dialog>
 </template>
