@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { agentTree, mergeAgentHistory } from '../shared/agents.ts';
-import type { Thread } from '../shared/protocol.ts';
+import type { Obj, Thread } from '../shared/protocol.ts';
 import { AppServer } from '../server/adapter.ts';
 import { serve } from '../server/main.ts';
 
@@ -75,6 +75,66 @@ test('a stale rollout cannot erase live output; a later snapshot repairs missed 
   assert.equal(mergeAgentHistory(fresh, live, false).turns!.at(-1)!.status, 'completed');
   assert.equal(mergeAgentHistory(fresh, live, false).turns!.at(-1)!.items[0]!.text, 'live output finished');
   assert.equal(mergeAgentHistory(fresh, live, true).status!.type, 'active');
+});
+
+test('mergeAgentHistory preserves concurrent reasoning summaries across refresh and prefers authoritative completed snapshots', () => {
+  const sparseLive = JSON.parse(JSON.stringify({
+    id: 'a', cwd: '/tmp', status: { type: 'active' },
+    turns: [{
+      id: 'work', status: 'inProgress', items: [
+        { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+        { id: 'r1', type: 'reasoning', viewerState: 'running', summary: [undefined, 'sec'], content: [undefined, 'raw-2'] },
+      ],
+    }],
+  })) as Thread;
+
+  // Authoritative completed refresh repairs missing earlier summary parts and clears running viewerState.
+  const completed: Thread = {
+    id: 'a', cwd: '/tmp', status: { type: 'idle' },
+    turns: [{
+      id: 'work', status: 'completed', items: [
+        { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+        { id: 'r1', type: 'reasoning', summary: ['first', 'second'], content: ['raw-1', 'raw-2 full'] as unknown as Obj[] },
+      ],
+    }],
+  };
+  const repaired = mergeAgentHistory(completed, sparseLive, false);
+  assert.deepEqual(repaired.turns![0]!.items[0]!.content, [{ type: 'text', text: 'question' }]);
+  assert.deepEqual(repaired.turns![0]!.items[1]!.summary, ['first', 'second']);
+  assert.deepEqual(repaired.turns![0]!.items[1]!.content, ['raw-1', 'raw-2 full']);
+  assert.equal(repaired.turns![0]!.items[1]!.viewerState, 'completed');
+
+  // Rewritten/normalized completed summary also wins when no newer live event arrived during fetch.
+  const normalized = structuredClone(completed);
+  normalized.turns![0]!.items[1]!.summary = ['Normalized A', 'Normalized B'];
+  assert.deepEqual(mergeAgentHistory(normalized, sparseLive, false).turns![0]!.items[1]!.summary, ['Normalized A', 'Normalized B']);
+
+  // Empty or omitted rollout summary on completion never erases streamed summaries and cleans JSON null holes.
+  const emptyCompleted = structuredClone(completed);
+  emptyCompleted.turns![0]!.items[1]!.summary = [];
+  const preserved = mergeAgentHistory(emptyCompleted, sparseLive, false).turns![0]!.items[1]!.summary!;
+  assert.deepEqual(Array.from(preserved), [undefined, 'sec']);
+  const omittedCompleted = structuredClone(completed);
+  delete omittedCompleted.turns![0]!.items[1]!.summary;
+  assert.deepEqual(Array.from(mergeAgentHistory(omittedCompleted, sparseLive, false).turns![0]!.items[1]!.summary!), [undefined, 'sec']);
+
+  // Partial completed rollout keeps authoritative entries without dropping live-only parts at other indices.
+  const partialCompleted = structuredClone(completed);
+  partialCompleted.turns![0]!.items[1]!.summary = ['first', null as unknown as string];
+  assert.deepEqual(mergeAgentHistory(partialCompleted, sparseLive, false).turns![0]!.items[1]!.summary, ['first', 'sec']);
+
+  // During active concurrent streaming, element-wise prefix merge keeps the furthest text at every index.
+  const mixedFresh: Thread = {
+    id: 'a', cwd: '/tmp', status: { type: 'active' },
+    turns: [{ id: 'work', status: 'inProgress', items: [{ id: 'r1', type: 'reasoning', summary: ['first full', 's'] }] }],
+  };
+  const mixedLive: Thread = {
+    id: 'a', cwd: '/tmp', status: { type: 'active' },
+    turns: [{ id: 'work', status: 'inProgress', items: [{ id: 'r1', type: 'reasoning', viewerState: 'running', summary: [undefined as unknown as string, 'second live'] }] }],
+  };
+  const merged = mergeAgentHistory(mixedFresh, mixedLive, true);
+  assert.deepEqual(merged.turns![0]!.items[0]!.summary, ['first full', 'second live']);
+  assert.equal(merged.turns![0]!.items[0]!.viewerState, 'running');
 });
 
 test('subagent reads include nested history, enforce directory boundaries and never resume or execute', async () => {

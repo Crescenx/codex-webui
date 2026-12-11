@@ -356,3 +356,43 @@ test('steer and flush send folded excerpts and validate the whole batch before i
   const projection=(await ok(http('/threads/'+b))).thread.turnReferences.find((r:Obj)=>r.messageId==='replacement-ref');
   assert.deepEqual(projection.references.map((r:{entries:{itemId:string}[]})=>r.entries[0].itemId),['large','small']);
 }));
+
+test('follow-up start, steer, and watchdog turns explicitly send empty additionalContext to clear prior references',()=>fixture(async(dir,adapter,http)=>{
+  const src=(await ok(http('/threads',{cwd:dir}))).thread.id,target=(await ok(http('/threads',{cwd:dir}))).thread.id,route='/threads/'+target+'/turns';
+  await adapter.call('mock/turn',{threadId:src,turnId:'src',items:[{id:'m1',type:'agentMessage',text:'prior session note'}]});
+  const sent:{method:string;params:Obj}[]=[];
+  const native=adapter.call.bind(adapter);
+  adapter.call=async(method,params={})=>{
+    if(method==='turn/start'||method==='turn/steer')sent.push({method,params:structuredClone(params)});
+    return native(method,params);
+  };
+  const {turn}=await ok(http(route,{text:'hold-tool',attachments:[],references:[{kind:'session',sourceThreadId:src}],clientMessageId:'with-ref'}));
+  assert.ok((sent.at(-1)!.params.additionalContext as Obj)['viewer:references']);
+  // Steering without references explicitly sends {} rather than omitting additionalContext.
+  await ok(http(route,{text:'plain steer',attachments:[],delivery:'steer',expectedTurnId:turn.id}));
+  assert.equal(sent.at(-1)!.method,'turn/steer');
+  assert.deepEqual(sent.at(-1)!.params.additionalContext,{});
+  await native('mock/release',{threadId:target,turnId:turn.id});
+  for(let i=0;i<60;i++){
+    const state=(await ok(http('/threads/'+target))).thread as Thread;
+    if(state.status?.type==='idle')break;
+    await new Promise(r=>setTimeout(r,25));
+  }
+  // A subsequent plain turn explicitly sends {} so Codex 0.175+ clears prior references.
+  await ok(http(route,{text:'plain follow-up',attachments:[]}));
+  assert.equal(sent.at(-1)!.method,'turn/start');
+  assert.deepEqual(sent.at(-1)!.params.additionalContext,{});
+  for(let i=0;i<60;i++){
+    const state=(await ok(http('/threads/'+target))).thread as Thread;
+    if(state.status?.type==='idle')break;
+    await new Promise(r=>setTimeout(r,25));
+  }
+  // A scheduled Watchdog turn on the same thread also clears foreground references with {}.
+  const created=await ok(http('/watchdogs',{threadId:target,name:'clear-check',prompt:'check status',intervalMinutes:60}));
+  const beforeWatchdog=sent.length;
+  await ok(http('/watchdogs/'+created.watchdog.id,{revision:created.watchdog.revision,action:'run_now'}));
+  for(let i=0;i<80&&sent.length===beforeWatchdog;i++)await new Promise(r=>setTimeout(r,25));
+  assert.equal(sent.length,beforeWatchdog+1);
+  assert.equal(sent.at(-1)!.method,'turn/start');
+  assert.deepEqual(sent.at(-1)!.params.additionalContext,{});
+}));

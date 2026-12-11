@@ -31,7 +31,7 @@ export function groupTraces(rows: TranscriptRow[]): TranscriptRow[] {
   for (const row of rows) {
     if (previous?.turn.id !== row.turn.id) { previous = undefined; pending.length = 0; }
     const item = row.original;
-    if (['agentMessage', 'userMessage', 'plan', 'handoff'].includes(item.type)) {
+    if (['agentMessage', 'userMessage', 'plan', 'handoff', 'imageGeneration'].includes(item.type)) {
       if (['agentMessage', 'plan'].includes(item.type) && (item.text?.trim() || item.questions?.length)) {
         for (const group of pending) group.active = false;
         pending.length = 0;

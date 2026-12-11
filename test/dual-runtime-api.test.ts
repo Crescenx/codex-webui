@@ -52,6 +52,7 @@ test('Viewer sends and switches back through the same model interface',async()=>
     assert.equal(carried.length,1);assert.equal(carried[0].url,'data:image/png;base64,'+image.toString('base64'));
     await until(async()=>((await codex.call('thread/read',{threadId:parent.id})).thread as {status?:{type:string}}).status?.type==='idle');
     await send('ordinary follow-up','mock',[attachment.id]);
+    assert.deepEqual(codex.calls.findLast(c=>c.method==='turn/start')!.params.additionalContext,{});
     await until(async()=>((await codex.call('thread/read',{threadId:parent.id})).thread as {status?:{type:string}}).status?.type==='idle');
     await send('continue','antigravity/mock');
     const googleInput=google.calls.findLast(c=>c.method==='turn/start')!.params.input as Obj[];

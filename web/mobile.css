@@ -130,3 +130,12 @@
 .mobile-workspace .reference-directory { max-width: 7ch; }
 .mobile-workspace .conversation-reference-actions, .mobile-workspace .reference-selection-bar { padding-inline: 10px; gap: 2px; }
 .mobile-workspace .record-select { min-height: 44px; }
+
+.viewer-mobile .image-generation { padding: 10px; }
+.viewer-mobile .image-trigger { min-width: 44px; }
+.viewer-mobile .image-trigger img { margin-inline: auto; }
+.viewer-mobile .image-action, .viewer-mobile .image-prompt summary { min-height: 44px; }
+.viewer-mobile .image-prompt summary { line-height: 44px; }
+.viewer-mobile dialog.image-lightbox { width: calc(100% - 12px); height: calc(var(--mobile-height, 100dvh) - 12px); }
+.viewer-mobile .image-lightbox-header { gap: 4px; padding: 4px 8px; }
+.viewer-mobile .image-lightbox-stage { padding: 4px; }

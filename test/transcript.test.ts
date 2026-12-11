@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { activity } from '../web/activity.ts';
+import { recordEntry, referenceSelectable } from '../shared/references.ts';
 import { createTranscriptMemory, groupReasoning, groupTraces, traceRows, itemView, searchableText, type TranscriptRow } from '../web/transcript.ts';
 
 test('trace defaults follow actual replies, preserve manual choices and retain every native search row', () => {
@@ -83,4 +85,25 @@ test('full-history search reads raw math, questions, command output and file dif
   assert.match(searchableText({ id: 'q', type: 'agentMessage', text: '$x^2$', questions: [{ title: '选择处理方式' }] }, turn), /\$x\^2\$\n选择处理方式/);
   assert.match(searchableText({ id: 'c', type: 'commandExecution', command: 'run', aggregatedOutput: 'buried output' }, turn), /buried output/);
   assert.equal(searchableText({ id: 'f', type: 'fileChange', changes: [{ path: '/old', kind: { type: 'update', move_path: '/new' }, diff: '+hidden' }] }, turn), '/old\n/new\n+hidden');
+});
+
+test('generated images stay in the conversation and both image items remain searchable and quotable', () => {
+  const turn = { id: 't', status: 'completed', items: [] };
+  const generate = { type: 'imageGeneration', id: 'gen', status: 'completed', savedPath: '/images/output.png',
+    imageName: 'Cutout', prompt: 'transparent dragon', revisedPrompt: 'a transparent dragon', aspectRatio: '1:1',
+    model: 'gemini-nano-banana-3', inputImages: [{ path: '/images/inputs/original.png', sha256: 'native hash' }] };
+  const view = { type: 'imageView', id: 'view', path: '/images/output.png' };
+  const rows = groupTraces([view, generate, { id: 'reason', type: 'reasoning' }].map(original => ({ key: original.id, original, turn })));
+  assert.equal(rows[1]!.trace, undefined);
+  assert.notEqual(rows[0]!.trace, rows[2]!.trace);
+  assert.ok(traceRows(rows, createTranscriptMemory().reading('image')).some(row => row.original === generate && !row.traceHeader));
+  assert.equal(activity(generate, turn).title, '编辑图片');
+  assert.equal(activity({ ...generate, inputImages: [] }, turn).title, '生成图片');
+  assert.equal(activity(view, turn).title, '查看图片');
+  assert.match(searchableText(generate, turn), /transparent dragon/);
+  assert.match(searchableText(generate, turn), /original\.png/);
+  assert.match(searchableText(view, turn), /output\.png/);
+  assert.match(recordEntry(generate, turn).text, /output\.png/);
+  assert.equal(recordEntry(view, turn).role, 'tool');
+  assert.equal(referenceSelectable(generate, turn), true);
 });

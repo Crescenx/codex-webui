@@ -3,10 +3,12 @@ import { computed, ref, watch } from 'vue';
 import type { Item, Turn } from '../../shared/protocol.ts';
 import { activity } from '../activity.ts';
 import { highlightInto, outputText } from '../highlight.ts';
+import ImageThumbnail from './ImageThumbnail.vue';
+import type { ImageAsset } from '../image-preview.ts';
 import FileChangeBlock from './FileChangeBlock.vue';
 import type { ItemView } from '../transcript.ts';
-const props = defineProps<{ item: Item; turn: Turn; cwd?: string; view: ItemView }>();
-const emit = defineEmits<{ copy: [text: string] }>();
+const props = defineProps<{ item: Item; turn: Turn; cwd?: string; view: ItemView; threadId: string }>();
+const emit = defineEmits<{ copy: [text: string]; preview: [asset: ImageAsset]; layout: [element: HTMLElement] }>();
 const info = computed(() => activity(props.item, props.turn));
 const command = computed(() => props.item.type === 'commandExecution');
 const expandable = computed(() => !!info.value.detail || (command.value && !!info.value.subject));
@@ -26,6 +28,11 @@ const labels: Record<string, string> = { running: '进行中', completed: '已�
 </script>
 <template>
   <FileChangeBlock v-if="item.type === 'fileChange'" :item="item" :turn="turn" :cwd="cwd" :view="view" @copy="emit('copy', $event)" />
+  <div v-else-if="item.type === 'imageView'" class="activity image-view" :class="info.state" data-kind="imageView">
+    <div class="activity-title"><span class="activity-label">{{ info.label }}</span><span v-if="info.subject" class="activity-subject" :title="info.subject">{{ info.subject }}</span></div>
+    <ImageThumbnail v-if="typeof item.path === 'string' && item.path" :thread-id="threadId" :path="item.path" :revision="item.status" @preview="emit('preview', $event)" @layout="emit('layout', $event)" />
+    <p v-else class="image-error">未返回图片路径</p>
+  </div>
   <component v-else :is="expandable ? 'details' : 'div'" class="activity" :class="info.state" :data-kind="item.type" :open="expandable ? open : undefined" @toggle="open = ($event.target as HTMLDetailsElement).open">
     <component :is="expandable ? 'summary' : 'div'" class="activity-title"><span class="activity-label">{{ info.label }}</span><code v-if="command && info.subject" ref="subject" class="activity-command" :title="info.subject"></code><span v-else-if="info.subject" class="activity-subject" :title="info.subject">{{ info.subject }}</span><span class="activity-state">{{ labels[info.state] || info.state }}</span><time v-if="info.state === 'running' && item.startedAt" :data-since="item.startedAt"> {{ Math.max(0, Math.floor((now - item.startedAt) / 1000)) }}s</time></component>
     <template v-if="command">

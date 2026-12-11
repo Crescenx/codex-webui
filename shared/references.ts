@@ -1,3 +1,4 @@
+import { imageItemDetail, imageTitle } from './image-items.ts';
 import type { Item, Obj, Turn } from './protocol.ts';
 
 export type ReferencePosition = { turnId: string; itemId: string };
@@ -9,13 +10,13 @@ export type TurnReferences = { messageId: string; references: TurnReferenceItem[
 export type ReferenceData = { turnReferences?: TurnReferences[] };
 export type ThreadSearchHit = { id: string; title: string; cwd: string; projectRoot?: string; preview?: string; updatedAt?: number; runtimeId?: string };
 
-const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch', 'imageView', 'collabAgentToolCall']);
+const toolTypes = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch', 'imageGeneration', 'imageView', 'collabAgentToolCall']);
 export function referenceCategory(item: Pick<Item, 'type'>): 'text' | 'tool' | 'reasoning' | null {
   return item.type === 'reasoning' ? 'reasoning' : ['userMessage', 'agentMessage', 'plan'].includes(item.type) ? 'text' : toolTypes.has(item.type) ? 'tool' : null;
 }
 export function referenceSelectable(item: Item, turn: Pick<Turn, 'status'>): boolean {
   if (!referenceCategory(item)) return false;
-  if (item.type === 'userMessage') return true;
+  if (item.type === 'userMessage' || item.type === 'imageView') return true;
   return turn.status !== 'inProgress' || item.viewerState === 'completed' || ['completed', 'failed', 'cancelled', 'declined'].includes(String(item.status));
 }
 
@@ -57,6 +58,7 @@ export function recordEntry(item: Item, turn: Pick<Turn, 'id' | 'status'>): Refe
   const category = referenceCategory(item);
   let text: string;
   if (item.type === 'userMessage') text = textContent(item.content) || item.text || '';
+  else if (item.type === 'imageGeneration' || item.type === 'imageView') text = [imageTitle(item), imageItemDetail(item)].filter(Boolean).join('\n');
   else if (category === 'reasoning') text = [textContent(item.summary), textContent(item.content), item.text].filter(Boolean).join('\n');
   else if (category === 'text') {
     text = [item.text, ...(item.questions ?? []).map(q => [q.title, ...(q.options ?? [])].join('\n'))].filter(Boolean).join('\n');

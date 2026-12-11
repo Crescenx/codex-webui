@@ -1,4 +1,4 @@
-import type { Thread, Item } from './protocol.ts';
+import { mergeTextList, type Thread, type Item } from './protocol.ts';
 import type { RuntimeId } from './runtime.ts';
 
 export function agentParent(t: Thread): string | undefined {
@@ -81,11 +81,20 @@ export function mergeAgentHistory(fresh: Thread, live: Thread, changed: boolean)
   for (const turn of live.turns || []) {
     const stored = turns.get(turn.id);
     if (!stored) { turns.set(turn.id, turn); continue; }
+    const turnDone = !changed && stored.status !== 'inProgress';
     const items = new Map<string, Item>(stored.items.map(i => [i.id, i]));
     for (const item of turn.items) {
       const saved = items.get(item.id), merged = { ...saved, ...item };
+      const itemDone = turnDone || (!changed && saved?.status === 'completed');
       for (const key of ['text', 'aggregatedOutput'] as const) if (saved?.[key] && (!item[key] || saved[key]!.startsWith(item[key]!))) merged[key] = saved[key];
+      if (merged.type === 'reasoning') {
+        for (const key of ['summary', 'content'] as const) {
+          const next = mergeTextList(saved?.[key], item[key], itemDone);
+          if (next) (merged as Record<string, unknown>)[key] = next;
+        }
+      }
       if (!changed && saved?.status === 'completed') merged.status = saved.status;
+      if (itemDone && merged.viewerState === 'running') merged.viewerState = 'completed';
       items.set(item.id, merged);
     }
     turns.set(turn.id, { ...stored, ...turn, status: changed || turn.status !== 'inProgress' ? turn.status : stored.status, items: [...items.values()] });

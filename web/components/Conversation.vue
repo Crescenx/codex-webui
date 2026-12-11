@@ -13,6 +13,9 @@ import { fileActionsKey } from '../file-actions.ts';
 import { createMermaidRenderer, mermaidKey } from '../mermaid.ts';
 import { groupReasoning, groupTraces, traceRows, itemView, messageSource, searchableText, transcriptMemoryKey, type TranscriptRow } from '../transcript.ts';
 import MessageBody from './MessageBody.vue';
+import ImageGenerationBlock from './ImageGenerationBlock.vue';
+import ImageLightbox from './ImageLightbox.vue';
+import type { ImageAsset } from '../image-preview.ts';
 import ActivityBlock from './ActivityBlock.vue';
 import ReasoningBlock from './ReasoningBlock.vue';
 import QuestionCard from './QuestionCard.vue';
@@ -67,6 +70,8 @@ function project(): TranscriptRow[] {
   // Only lightweight references span the whole history; detached copies are made for mounted rows.
   return groupTraces(groupReasoning((toRaw(current.value)?.turns || []).flatMap(turn => turn.items.map(item => ({ key: `${threadId.value}:${turn.id}:${item.id}`, original: toRaw(item) as Item, turn: { id: turn.id, status: turn.status, items: [] } })))));
 }
+const lightbox = ref<InstanceType<typeof ImageLightbox>>();
+function showImage(asset: ImageAsset) { void lightbox.value?.show(asset); }
 const conversation = ref<HTMLElement>(), allRows = shallowRef(project()), heldTrace = ref('');
 const mathIndex = createMathContextIndex();
 const mathContexts = computed(() => mathIndex(allRows.value.map(row => row.original)));
@@ -74,7 +79,7 @@ const rows = computed(() => traceRows(allRows.value, reading, heldTrace.value, f
 const rowIndices = computed(() => new Map(rows.value.map((row, index) => [row.key, index])));
 const mermaid = createMermaidRenderer(() => conversation.value); provide(mermaidKey, mermaid);
 const focusKey = ref(''), selectionRange = shallowRef<[number, number] | null>(null);
-const estimate = (index: number) => ['agentMessage', 'plan'].includes(rows.value[index]?.original.type || '') ? 320 : rows.value[index]?.original.type === 'userMessage' ? 100 : 65;
+const estimate = (index: number) => ['agentMessage', 'plan', 'imageGeneration'].includes(rows.value[index]?.original.type || '') ? 320 : rows.value[index]?.original.type === 'userMessage' ? 100 : 65;
 const initialRect = { width: reading.width || 860, height: 800 }, padding = props.readonly ? 16 : 40;
 const initialSizes = new Map(reading.measurements.map(item => [item.key, item.size]));
 // The scroll offset is the viewport's top, not the end of the transcript.
@@ -312,9 +317,10 @@ defineExpose({openSearch});
           <label v-if="selecting && referenceCategory(row.item)" class="record-select" data-copy-ignore><input type="checkbox" :checked="selectedRecords.has(row.key)" :disabled="!referenceSelectable(row.item,row.turn)" @change="toggleRecord(row)"> {{ referenceCategory(row.item) === 'tool' ? '选择此工具记录' : referenceCategory(row.item) === 'reasoning' ? '选择此推理记录' : '选择此消息' }}<span v-if="!referenceSelectable(row.item,row.turn)">（仍在生成）</span></label>
           <div class="message-header" data-copy-ignore :hidden="!row.message"><span v-if="row.message">{{ row.item.type === 'userMessage' ? (readonly ? '任务输入' : '你') : row.item.type === 'handoff' ? '接手记录' : runtimeName((row.item.source || current || {}) as {runtimeId?: 'codex'}) + (row.item.type === 'plan' ? ' · Plan' : '') }}</span><button v-if="row.item.type === 'agentMessage' || row.item.type === 'plan'" type="button" class="quiet" @click="copy(row.source)">复制 Markdown</button></div>
           <QuestionCard v-if="!readonly && row.item.type === 'agentMessage' && row.item.delivery === 'async' && row.item.questions?.length" :item="row.item" :turn="row.turn" />
-          <MessageBody v-else-if="row.message" :source="turnReferenceRow(row.item)?.legacyText ?? row.source" :markdown="row.item.type !== 'userMessage'" :thread-id="threadId" :item-key="row.key" :complete="row.turn.status !== 'inProgress'" :math-definitions="mathContexts.get(row.item.id)" @copy="copy" @layout="contentLayout" />
-          <ReasoningBlock v-else-if="row.reasoning" :item="row.item" :turn="row.turn" :group="row.reasoning" :thread-id="threadId" :item-key="row.key" :math-definitions="mathContexts.get(row.item.id)" @copy="copy" @layout="contentLayout" />
-          <ActivityBlock v-else :item="row.item" :turn="row.turn" :cwd="current?.cwd" :view="row.view" @copy="copy" />
+          <MessageBody v-else-if="row.message" :source="turnReferenceRow(row.item)?.legacyText ?? row.source" :markdown="row.item.type !== 'userMessage'" :thread-id="threadId" :item-key="row.key" :complete="row.turn.status !== 'inProgress'" :math-definitions="mathContexts.get(row.item.id)" @copy="copy" @layout="contentLayout" @preview="showImage" />
+          <ReasoningBlock v-else-if="row.reasoning" :item="row.item" :turn="row.turn" :group="row.reasoning" :thread-id="threadId" :item-key="row.key" :math-definitions="mathContexts.get(row.item.id)" @copy="copy" @layout="contentLayout" @preview="showImage" />
+          <ImageGenerationBlock v-else-if="row.item.type === 'imageGeneration'" :item="row.item" :turn="row.turn" :thread-id="threadId" @copy="copy" @layout="contentLayout" @preview="showImage" />
+          <ActivityBlock v-else :item="row.item" :turn="row.turn" :thread-id="threadId" :cwd="current?.cwd" :view="row.view" @copy="copy" @layout="contentLayout" @preview="showImage" />
           <div v-if="turnReferenceRow(row.item)?.references.length" class="turn-references" data-copy-ignore>
             <ReferenceCard v-for="(r, i) in turnReferenceRow(row.item)?.references" :key="i" :reference="r" @toggle="layout()" />
           </div>
@@ -324,5 +330,6 @@ defineExpose({openSearch});
   </div>
   <div v-if="pendingOutput" role="status" class="muted">{{ pendingOutput }}</div>
   <button :id="readonly ? 'agent-latest' : 'latest'" class="quiet latest" :hidden="follow" @click="latest">↓ 回到最新</button>
+  <ImageLightbox ref="lightbox" />
   <SessionPicker v-if="!readonly" ref="sessionPicker" :mobile="mobile" @forwarded="clearSelection" />
 </template>

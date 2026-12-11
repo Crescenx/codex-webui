@@ -1,4 +1,4 @@
-import { open, realpath, stat } from 'node:fs/promises';
+import { lstat, open, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -67,12 +67,80 @@ export async function localFile(target:string,cwd:string,roots:string[]) {
   const requested=path.resolve(cwd,raw);
   const p=await realpath(requested).catch(()=>{throw new HttpError(404,'文件不存在');});
   if(!roots.some(r=>inside(r,p)))throw new HttpError(403,'文件超出授权目录');
-  // Preview/open only visible project files, never hidden credentials or configuration stores.
-  if([requested,p].some(v=>v.split(path.sep).some(s=>s.startsWith('.'))))throw new HttpError(403,'不打开隐藏或敏感配置文件');
+  // Preserve the raw segments too, since resolve() can remove a hidden segment before checking it.
+  if([raw,requested,p].some(v=>v.split(path.sep).some(s=>s.startsWith('.')&&s!=='.'&&s!=='..')))throw new HttpError(403,'不打开隐藏或敏感配置文件');
   const info=await stat(p);
   if(!info.isFile()&&!info.isDirectory())throw new HttpError(400,'引用不是普通文件或文件夹');
   return {path:p,line,column};
 }
+export function generatedImageTarget(target: string, cwd: string, root: string) {
+  const absolute = path.isAbsolute(target) ? target : cwd + path.sep + target;
+  if (absolute.startsWith(root + path.sep)) return absolute.slice(root.length + 1);
+  if (inside(root, absolute)) return '';
+}
+
+export async function generatedImageFile(root: string, relative: string, allowedThreadIds: Set<string>, layout: 'generated-images' | 'app-core') {
+  const parts = relative.split(path.sep);
+  const id = parts[0], name = parts.at(-1)!;
+  const directory = layout === 'app-core' ? [id, '.gemini', 'antigravity-ide', 'brain', id, '.user_uploaded'] : [id];
+  if (!allowedThreadIds.has(id) || [id, name].some(part => !part || part.startsWith('.') || /[\x00-\x1f\x7f]/.test(part)) ||
+      parts.length !== directory.length + 1 || directory.some((part, index) => parts[index] !== part)) {
+    throw new HttpError(403, '图片超出会话授权目录');
+  }
+  const file = path.join(root, relative);
+  const forbidden = () => new HttpError(403, '不打开链接或非普通图片文件');
+  const missing = (error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') throw new HttpError(404, '图片不存在');
+    if (error.code === 'ENOTDIR' || error.code === 'ELOOP') throw forbidden();
+    throw error;
+  };
+  let dir = root;
+  for (const segment of ['', ...directory]) {
+    dir = path.join(dir, segment);
+    if (!(await lstat(dir).catch(missing)).isDirectory()) throw forbidden();
+  }
+  const info = await lstat(file).catch(missing);
+  if (!info.isFile() || await realpath(file).catch(missing) !== file) throw forbidden();
+  return { path: file, line: 1, column: 1, generated: true };
+}
+
+function requireImageMime(data: Buffer) {
+  const mime = imageMime(data);
+  if (!mime) throw new HttpError(415, '仅支持 PNG、JPEG、WebP、GIF 图片');
+  return mime;
+}
+
+export async function fileImageMime(handle: FileHandle, required = false) {
+  const prefix = Buffer.alloc(12);
+  let size = 0;
+  while (size < prefix.length) {
+    const { bytesRead } = await handle.read(prefix, size, prefix.length - size, size);
+    if (!bytesRead) break;
+    size += bytesRead;
+  }
+  const data = prefix.subarray(0, size);
+  return required ? requireImageMime(data) : imageMime(data);
+}
+
+export async function openDownloadFile(file: { path: string; generated?: boolean }) {
+  const handle = await open(file.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+    if (error.code === 'ENOENT') throw new HttpError(404, '文件不存在');
+    if (error.code === 'ELOOP') throw new HttpError(403, '不打开链接文件');
+    throw error;
+  });
+  try {
+    // On Linux, verify the opened inode's path too, including any concurrently replaced parent.
+    if (file.generated && process.platform === 'linux' &&
+        await realpath('/proc/self/fd/' + handle.fd).catch(() => '') !== file.path) {
+      throw new HttpError(403, '图片超出会话授权目录');
+    }
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
 export async function previewFile(file:{path:string;line:number;column:number}) {
   const handle=await open(file.path,constants.O_RDONLY|constants.O_NOFOLLOW);
   let text:string;
@@ -89,8 +157,8 @@ export async function previewFile(file:{path:string;line:number;column:number}) 
   const start=Math.max(1,file.line-5);
   return {...file,start,totalLines:lines.length,lines:lines.slice(start-1,file.line+5)};
 }
-export async function imageFile(file: { path: string }) {
-  const handle = await open(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+export async function imageFile(file: { path: string; generated?: boolean }) {
+  const handle = await openDownloadFile(file);
   try {
     const s = await handle.stat();
     if (!s.isFile() || s.size > 25 * 1024 * 1024) throw new HttpError(413, '仅显示不超过 25 MiB 的图片');
@@ -101,9 +169,8 @@ export async function imageFile(file: { path: string }) {
       size += bytesRead;
     }
     if (size > s.size) throw new HttpError(409, '图片读取期间发生变化，请重试');
-    const data = buffer.subarray(0, size), mime = imageMime(data);
-    if (!mime) throw new HttpError(415, '仅支持 PNG、JPEG、WebP 图片');
-    return { data, mime };
+    const data = buffer.subarray(0, size);
+    return { data, mime: requireImageMime(data) };
   } finally { await handle.close(); }
 }
 export async function windowsFilePath(file: string) {

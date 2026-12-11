@@ -235,3 +235,17 @@ test('bracket delimiters do not alter code, URLs, ordinary escapes or incomplete
   assert.doesNotMatch(renderMarkdown('\\['+'x'.repeat(33000)+'\\]').html,/class="katex"/);
   assert.doesNotMatch(renderMarkdown(String.raw`\[\href{javascript:alert(1)}{x}\]`).html,/href="javascript:/);
 });
+
+test('file images share the local path policy with links on both local and direct nodes', () => {
+  const local = renderMarkdown('![图](file:///path/to/%E5%9B%BE.png)', 'thread').html;
+  assert.match(local, /src="\/api\/files\/image\?threadId=thread&#x26;target=%2Fpath%2Fto%2F%E5%9B%BE.png"/);
+  const direct = renderMarkdown('![图](file://localhost/C:/My%20Project/p.png) [文件](file://localhost/C:/My%20Project/p.png#L9)', 'thread', new Map(), { apiBase: 'https://node.example/api' }).html;
+  assert.match(direct, /src="https:\/\/node.example\/api\/files\/image\?.*target=%2Fmnt%2Fc%2FMy\+Project%2Fp.png"/);
+  assert.match(direct, /crossorigin="anonymous"/i);
+  assert.match(direct, /data-file="\/mnt\/c\/My Project\/p.png#L9"/);
+  for (const source of ['file://remote/path.png', 'file:///bad%0Apath.png', 'https://example.com/img.png', 'http://example.com/img.png', 'data:image/png;base64,AAAA', '//example.com/img.png']) {
+    const html = renderMarkdown('![blocked](' + source + ')', 'thread').html;
+    assert.doesNotMatch(html, /<img/);
+    assert.match(html, /\[图片：blocked\]/);
+  }
+});

@@ -150,11 +150,63 @@ export function windowsEvidence(value: unknown): string[] {
 export function messageReceived(message: { id: unknown; forwardedAs?: readonly string[] }, received: ReadonlySet<unknown>): boolean {
   return received.has(message.id) || !!message.forwardedAs?.some(id => received.has(id));
 }
-function mergeItems(previous:Item[],incoming:Item[]):Item[] {
+function normalizeTextList(list: readonly unknown[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < list.length; i++) if (typeof list[i] === 'string') out[i] = list[i] as string;
+  return out;
+}
+export function mergeTextList(saved: unknown, live: unknown, preferSaved = false): string[] | undefined {
+  const a = Array.isArray(saved) ? saved : undefined;
+  const b = Array.isArray(live) ? live : undefined;
+  if (!a) return b ? normalizeTextList(b) : undefined;
+  if (!b) return normalizeTextList(a);
+  const length = Math.max(a.length, b.length);
+  const out: string[] = [];
+  for (let i = 0; i < length; i++) {
+    const s = typeof a[i] === 'string' ? a[i] : undefined;
+    const l = typeof b[i] === 'string' ? b[i] : undefined;
+    if (s !== undefined && ((preferSaved && s.length > 0) || l === undefined || s.startsWith(l))) out[i] = s;
+    else if (l !== undefined) out[i] = l;
+    else if (s !== undefined) out[i] = s;
+  }
+  return out;
+}
+function parseSummaryIndex(value: unknown): number | undefined {
+  if (value === undefined) return 0;
+  if (typeof value === 'boolean' || value === null || value === '' || typeof value === 'object') return undefined;
+  const index = Number(value);
+  return Number.isInteger(index) && index >= 0 && index < 1000 ? index : undefined;
+}
+function mergeItems(previous:Item[],incoming:Item[],mode:'running'|'completed'|'ended'='ended'):Item[] {
   const items=previous.slice();
   for(const item of incoming) {
     const index=items.findIndex(i=>i.id===item.id);
-    if(index>=0)items[index]={...items[index],...item};
+    if(index>=0) {
+      const existing=items[index]!;
+      if(mode==='running' && existing.viewerState==='completed')continue;
+      const merged:Item={...existing,...item};
+      if(mode==='completed') {
+        if(!item.text && existing.text)merged.text=existing.text;
+        if(!item.aggregatedOutput && existing.aggregatedOutput)merged.aggregatedOutput=existing.aggregatedOutput;
+        if(merged.type==='reasoning') {
+          const summary=mergeTextList(item.summary,existing.summary,true);
+          if(summary)merged.summary=summary;
+          const content=mergeTextList(item.content,existing.content,true);
+          if(content)(merged as Obj).content=content;
+        }
+        if(merged.viewerState==='running')merged.viewerState='completed';
+      } else {
+        if(existing.text && (!item.text || existing.text.startsWith(item.text)))merged.text=existing.text;
+        if(existing.aggregatedOutput && (!item.aggregatedOutput || existing.aggregatedOutput.startsWith(item.aggregatedOutput)))merged.aggregatedOutput=existing.aggregatedOutput;
+        if(merged.type==='reasoning') {
+          const summary=mergeTextList(existing.summary,item.summary);
+          if(summary)merged.summary=summary;
+          const content=mergeTextList(existing.content,item.content);
+          if(content)(merged as Obj).content=content;
+        }
+      }
+      items[index]=merged;
+    }
     // The first user item is the turn's input, even if its notification arrives late.
     else if(item.type==='userMessage' && !items.some(i=>i.type==='userMessage'))items.unshift(item);
     else items.push(item);
@@ -201,12 +253,13 @@ export function reduceNotice(thread: Thread, n: Notice): void {
   }
   if (n.method === 'turn/started' || n.method === 'turn/completed') {
     const incoming = object(p.turn) as Turn;
+    const mode = n.method === 'turn/started' ? 'running' : incoming.status === 'completed' ? 'completed' : 'ended';
     thread.turns ??= [];
     const previous = thread.turns.find(t => t.id === incoming.id);
     if (previous && previous.status !== 'inProgress' && n.method === 'turn/started') {
-      previous.items=mergeItems(previous.items,incoming.items||[]);return;
+      previous.items=mergeItems(previous.items,incoming.items||[],'running');return;
     }
-    if (previous) Object.assign(previous, incoming, { items:mergeItems(previous.items,incoming.items||[]) });
+    if (previous) Object.assign(previous, incoming, { items:mergeItems(previous.items,incoming.items||[],mode) });
     else thread.turns.push({ ...incoming, items: incoming.items || [] });
     if(previous && n.method==='turn/completed')delete previous.retryMessage;
     thread.status = { type: n.method === 'turn/started' ? 'active' : 'idle' };
@@ -220,23 +273,45 @@ export function reduceNotice(thread: Thread, n: Notice): void {
     turn={id:p.turnId,status:'inProgress',items:[]};(thread.turns??=[]).push(turn);
   }
   if (n.method === 'item/started' || n.method === 'item/completed') {
-    const item = { ...object(p.item), viewerState:n.method==='item/started'?'running':'completed' } as Item;
+    const mode = n.method === 'item/started' ? 'running' : 'completed';
+    const item = { ...object(p.item), viewerState: mode } as Item;
     if(item.type!=='userMessage')delete turn.retryMessage;
     if(n.method==='item/started') item.startedAt=Date.now();
-    turn.items=mergeItems(turn.items,[item]);
+    turn.items=mergeItems(turn.items,[item],mode);
+  } else if (n.method === 'item/reasoning/summaryPartAdded') {
+    const index = parseSummaryIndex(p.summaryIndex);
+    if (index === undefined) return;
+    let item = turn.items.find(i => i.id === p.itemId);
+    if (!item && typeof p.itemId === 'string') {
+      item = { id: p.itemId, type: 'reasoning', summary: [], viewerState: 'running' };
+      turn.items.push(item);
+    }
+    if (!item || item.viewerState === 'completed') return;
+    delete turn.retryMessage;
+    const summary = item.summary ? item.summary.slice() : [];
+    if (typeof summary[index] !== 'string') summary[index] = '';
+    turn.items[turn.items.findIndex(i => i.id === item!.id)] = { ...item, summary };
   } else if (typeof p.delta === 'string') {
+    const summaryIdx = n.method === 'item/reasoning/summaryTextDelta' ? parseSummaryIndex(p.summaryIndex) : undefined;
+    if (n.method === 'item/reasoning/summaryTextDelta' && summaryIdx === undefined) return;
     let item = turn.items.find(i => i.id === p.itemId);
     if (!item && ['item/agentMessage/delta','item/plan/delta'].includes(n.method)) {
       item = { id: string(p.itemId), type: n.method==='item/plan/delta'?'plan':'agentMessage', text: '' };
       turn.items.push(item);
+    } else if (!item && n.method === 'item/reasoning/summaryTextDelta' && typeof p.itemId === 'string') {
+      item = { id: p.itemId, type: 'reasoning', summary: [], viewerState: 'running' };
+      turn.items.push(item);
     }
-    if (!item) return;
+    if (!item || item.viewerState === 'completed') return;
     delete turn.retryMessage;
     // Stable identities let displays reuse unchanged history without serializing it.
     item = { ...item, ...(item.summary ? { summary: item.summary.slice() } : {}) };
     turn.items[turn.items.findIndex(i => i.id === item!.id)] = item;
     if (['item/agentMessage/delta','item/plan/delta'].includes(n.method)) item.text = (item.text || '') + p.delta;
-    if(n.method==='item/reasoning/summaryTextDelta') { const index=Number(p.summaryIndex)||0; if(index>=0 && index<1000) {item.summary??=[];item.summary[index]=(item.summary[index]||'')+p.delta;} }
+    if (summaryIdx !== undefined) {
+      item.summary ??= [];
+      item.summary[summaryIdx] = (typeof item.summary[summaryIdx] === 'string' ? item.summary[summaryIdx] : '') + p.delta;
+    }
     if (n.method === 'item/commandExecution/outputDelta') {
       // ponytail: bound display output; full command logs remain in Codex history.
       item.aggregatedOutput = ((item.aggregatedOutput || '') + p.delta).slice(-100_000);

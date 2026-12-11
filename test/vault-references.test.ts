@@ -42,5 +42,29 @@ test('plugin and browser share cross-project references within authorized roots'
     assert.equal(thread.turnReferences[0].messageId,'vault-send');
     assert.equal(thread.turnReferences[0].references[0].sourceThreadId,outside);
     assert.equal((await req('/threads/'+target)).status,200,'old plugin reads are unchanged');
+    for(let i=0;i<60;i++){
+      const state=(await (await req('/threads/'+target)).json()).thread;
+      if(state.status?.type==='idle')break;
+      await new Promise(r=>setTimeout(r,25));
+    }
+    const startContexts:Record<string,unknown>[]=[];
+    const native=adapter.call.bind(adapter);
+    adapter.call=async(method,params={})=>{
+      if(method==='turn/start')startContexts.push(structuredClone(params.additionalContext as Record<string,unknown>));
+      return native(method,params);
+    };
+    assert.equal((await req(`/threads/${target}/turns`,{text:'plain vault follow-up',attachments:[]})).status,200);
+    assert.deepEqual(Object.keys(startContexts.at(-1)!),['vault:environment']);
+    for(let i=0;i<60;i++){
+      const state=(await (await req('/threads/'+target)).json()).thread;
+      if(state.status?.type==='idle')break;
+      await new Promise(r=>setTimeout(r,25));
+    }
+    const created=await (await req('/watchdogs',{threadId:target,name:'vault-wd',prompt:'check vault',intervalMinutes:60},false)).json();
+    const before=startContexts.length;
+    assert.equal((await req(`/watchdogs/${created.watchdog.id}`,{revision:created.watchdog.revision,action:'run_now'},false)).status,200);
+    for(let i=0;i<80&&startContexts.length===before;i++)await new Promise(r=>setTimeout(r,25));
+    assert.equal(startContexts.length,before+1);
+    assert.deepEqual(Object.keys(startContexts.at(-1)!),['vault:environment']);
   }finally{await app.stop();await rm(dir,{recursive:true,force:true});}
 });

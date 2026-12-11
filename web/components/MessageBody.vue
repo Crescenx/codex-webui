@@ -1,15 +1,16 @@
 <script setup lang="ts">
-import { viewerDocument, viewerWindow } from '../environment.ts';
+import { viewerDocument, viewerWindow, isHTMLElement } from '../environment.ts';
 
 import { inject, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { clearRendered, renderInto } from '../render.ts';
 import { cancelMarkdown, markdownContextKey, renderMarkdownAsync } from '../markdown-client.ts';
 import { mermaidKey, type DiagramView } from '../mermaid.ts';
 import { transcriptMemoryKey } from '../transcript.ts';
+import { imageFilename, type ImageAsset } from '../image-preview.ts';
 import { viewerKey } from '../store.ts';
 import type { MathDefinitions } from '../../shared/tex-macros.ts';
 const props = defineProps<{ source: string; markdown: boolean; threadId?: string; itemKey?: string; complete?: boolean; mathDefinitions?: MathDefinitions }>();
-const emit = defineEmits<{ copy: [text: string]; layout: [element?: HTMLElement] }>();
+const emit = defineEmits<{ copy: [text: string]; layout: [element?: HTMLElement]; preview: [asset: ImageAsset] }>();
 const body = ref<HTMLElement>();
 const painted = ref(false);
 const mermaid = inject(mermaidKey)!;
@@ -65,6 +66,19 @@ async function paint() {
     if(current()&&body.value){clear();body.value.textContent=source;body.value.title='Markdown 渲染失败：'+String(error);painted.value=true;emit('layout', body.value);}
   }finally{rendering=false;if(pending&&!disposed)schedule();}
 }
+function previewImage(event: MouseEvent | KeyboardEvent) {
+  if ('key' in event && !['Enter', ' '].includes(event.key)) return;
+  const img = event.target;
+  if (!isHTMLElement(img) || !img.matches('img[role="button"]') || !props.threadId) return;
+  const image = img as HTMLImageElement;
+  event.preventDefault();
+  event.stopPropagation();
+  emit('preview', { threadId: props.threadId, path: image.title, name: imageFilename(image.title),
+    src: image.currentSrc || image.src, crossOrigin: image.crossOrigin === 'anonymous' ? 'anonymous' : undefined });
+}
+function imageLayout(event: Event) {
+  if (isHTMLElement(event.target) && event.target.matches('img')) emit('layout', body.value);
+}
 function schedule() {
   if (!pending||rendering||disposed) return;
   clearTimeout(timer);
@@ -75,4 +89,4 @@ watch([body, () => props.source, () => props.markdown, () => props.threadId, () 
 onMounted(() => viewerDocument().addEventListener('selectionchange', schedule));
 onBeforeUnmount(() => { disposed=true;clear(); viewerDocument().removeEventListener('selectionchange', schedule); });
 </script>
-<template><div ref="body" class="markdown" :data-layout-pending="markdown && !painted ? '' : undefined"></div></template>
+<template><div ref="body" class="markdown" @click="previewImage" @keydown="previewImage" @load.capture="imageLayout" @error.capture="imageLayout" :data-layout-pending="markdown && !painted ? '' : undefined"></div></template>

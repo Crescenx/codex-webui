@@ -25,8 +25,8 @@ type BankedResetRequest = { resetId: string; requestId: string };
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 const uncertainOutcome = (error: unknown) => /timed out|中断尚未确认|结果未知/i.test(message(error));
 const streamingMethods = new Set([
-  'turn/started', 'item/started', 'item/completed', 'item/agentMessage/delta',
-  'item/reasoning/summaryTextDelta', 'item/reasoning/textDelta', 'item/commandExecution/outputDelta',
+  'turn/started', 'item/started', 'item/completed', 'item/agentMessage/delta', 'item/plan/delta',
+  'item/reasoning/summaryPartAdded', 'item/reasoning/summaryTextDelta', 'item/reasoning/textDelta', 'item/commandExecution/outputDelta',
 ]);
 const questionPrefix = (item: DeepReadonly<Pick<Item, 'questions'>>) => '回答 Codex 提问：\n' + (item.questions || []).map((q, i) => `${i + 1}. ${q.title}`).join('\n') + '\n\n';
 

@@ -1,3 +1,4 @@
+import { imageItemDetail, imageTitle } from '../shared/image-items.ts';
 import type { Item, Turn } from '../shared/protocol.ts';
 export function activityState(item:Item,turn:Turn) {
   if (item.status === 'cancelled') return 'cancelled';
@@ -25,6 +26,11 @@ const peerToolTitles: Record<string, string> = {
 };
 export function activity(item:Item,turn:Turn) {
   const state = activityState(item, turn);
+  if (item.type === 'imageGeneration' || item.type === 'imageView') {
+    const title = imageTitle(item);
+    const subject = item.type === 'imageView' ? item.path : item.imageName || item.savedPath;
+    return { state, title, label: title, subject: typeof subject === 'string' ? subject : '', detail: imageItemDetail(item) };
+  }
   const agentResult=item.type==='collabAgentToolCall'&&item.tool==='agentResult';
 
   const action=item.action as {type?:string;query?:string;queries?:string[];url?:string}|undefined;

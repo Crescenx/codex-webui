@@ -38,11 +38,27 @@ const sanitizer = unified().use(rehypeSanitize, {
       ...defaultSchema.attributes,
       '*': [...(defaultSchema.attributes?.['*'] || []), 'dataAtom','dataCopyIgnore','dataMermaid'],
       a: [...(defaultSchema.attributes?.a || []), 'target', 'rel','dataFile','dataExternal','tabIndex','role'],
-      img: [...(defaultSchema.attributes?.img || []), 'crossOrigin'],
+      img: [...(defaultSchema.attributes?.img || []), 'crossOrigin', 'tabIndex', 'role', 'ariaLabel'],
       small:['className','dataCopyIgnore'],
       code: [...(defaultSchema.attributes?.code || []).filter(a=>(Array.isArray(a)?a[0]:a)!=='className'), ['className', /^language-./, 'math-inline', 'math-display']],
     },
   });
+function localTarget(value: string, allowLine = false): string {
+  try {
+    let target: string;
+    if (/^file:/i.test(value)) {
+      const uri = new URL(value);
+      if (uri.hostname && uri.hostname !== 'localhost') return '';
+      target = decodeURIComponent(uri.pathname).replace(/^\/([a-z]):\//i, (_, drive: string) => '/mnt/' + drive.toLowerCase() + '/');
+      if (allowLine && /^#L\d+$/.test(uri.hash)) target += uri.hash;
+    } else {
+      target = decodeURIComponent(value);
+    }
+    const path = allowLine ? target.replace(/:\d+(?::\d+)?$/, '') : target;
+    return /[\x00-\x1f\x7f]/.test(target) || /^[a-z][a-z\d+.-]*:/i.test(path) || target.startsWith('//') ? '' : target;
+  } catch { return ''; }
+}
+
 export type MarkdownContext = { vault?: string; vaultRoot?: string; mathDefinitions?: MathDefinitions; apiBase?: string };
 export function renderMarkdown(source: string, threadId?: string, cache = new Map<string, string>(), context: MarkdownContext = {vault:materialVault(),vaultRoot:materialVaultRoot()}): Rendered {
   const formatter = unified().use(highlightBlocks).use(renderMath, context.mathDefinitions).use(rehypeStringify);
@@ -78,12 +94,14 @@ export function renderMarkdown(source: string, threadId?: string, cache = new Ma
         if (node.tagName === 'pre' && diagramStarts.has(String(node.position?.start.offset))) node.properties.dataMermaid = String(node.position!.start.offset);
         // Remote images must never load merely because a model emitted Markdown.
         if (node.tagName === 'img') {
-          let target = '';
-          try { target = decodeURIComponent(String(node.properties.src || '')); } catch { /* incomplete URL */ }
-          if (threadId && target && !/^[a-z][a-z\d+.-]*:/i.test(target) && !target.startsWith('//')) {
+          const target = localTarget(String(node.properties.src || ''));
+          if (threadId && target) {
             node.properties.src = (context.apiBase || '/api') + '/files/image?' + new URLSearchParams({ threadId, target });
             if (/^https?:\/\//i.test(context.apiBase || '')) node.properties.crossOrigin = 'anonymous';
             node.properties.title = target;
+            node.properties.tabIndex = 0;
+            node.properties.role = 'button';
+            node.properties.ariaLabel = '大图预览：' + (node.properties.alt || target.split('/').at(-1));
           } else {
             node.tagName = 'span'; node.children = [{ type:'text', value: `[图片：${node.properties.alt || 'image'}]` }];
             delete node.properties.src; delete node.properties.alt;
@@ -94,20 +112,8 @@ export function renderMarkdown(source: string, threadId?: string, cache = new Ma
           if (/^https?:\/\//i.test(href)) {try{new URL(href);node.properties.dataExternal=href;}catch{delete node.properties.href;}}
           else {
             delete node.properties.href;
-            let target = '';
             // HAST URLs are URI-encoded; file APIs and the clipboard take native paths.
-            try { target = decodeURIComponent(href); } catch { /* incomplete URL */ }
-            if(/^file:/i.test(href)) {
-              target='';
-              try {
-                const uri=new URL(href);
-                if(!uri.hostname || uri.hostname==='localhost') {
-                  target=decodeURIComponent(uri.pathname);
-                  target=target.replace(/^\/([a-z]):\//i,(_,drive:string)=>'/mnt/'+drive.toLowerCase()+'/');
-                  if(uri.hash && /^#L\d+$/.test(uri.hash))target+=uri.hash;
-                }
-              } catch { /* malformed local file URL */ }
-            }
+            let target = localTarget(href, true);
             if(href.startsWith('obsidian://open?') && context.vault){
               try{const uri=new URL(href);target=uri.searchParams.get('vault')===context.vault?uri.searchParams.get('file')||'':'';
                 if(target.startsWith('/') || target.includes('\\') || target.split('/').some(p=>p==='..'||p==='.'))target='';

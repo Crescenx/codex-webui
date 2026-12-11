@@ -11,7 +11,8 @@ import type {RuntimeId, RuntimeState} from '../shared/runtime.ts';
 type LaunchOptions = Parameters<AppServer['configureLaunch']>[0];
 
 const threadPrefix='agy:', modelPrefix='antigravity/', cursorPrefix='viewer-runtimes:';
-const bareThread=(id:unknown)=>typeof id==='string'&&id.startsWith(threadPrefix)?id.slice(threadPrefix.length):id;
+export const antigravityNativeThreadId=(id:string)=>id.startsWith(threadPrefix)?id.slice(threadPrefix.length):id;
+const bareThread=(id:unknown)=>typeof id==='string'?antigravityNativeThreadId(id):id;
 const bareModel=(model:unknown)=>typeof model==='string'&&model.startsWith(modelPrefix)?model.slice(modelPrefix.length):model;
 
 function antigravityQuotaBuckets(params:Obj) {

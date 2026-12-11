@@ -137,6 +137,55 @@ test('delta updates replace only their item and leave prior snapshots untouched'
   assert.equal(log.aggregatedOutput, 'old');
   assert.equal(t.turns![0].items[0].aggregatedOutput, 'old+new');
 });
+test('reasoning stream handles pre-start parts, out-of-order indices, late item/started, and ignores post-completion replays', () => {
+  const t: Thread = { id: 't', cwd: '/tmp', turns: [{ id: 'turn', status: 'inProgress', retryMessage: 'retrying', items: [] }] };
+  const base = { threadId: 't', turnId: 'turn', itemId: 'r1' };
+  // Invalid indices before item/started must not create a stray item or clear retryMessage.
+  for (const summaryIndex of [-1, 1.5, 1000, 'bad', null, '', false, true, []]) {
+    reduceNotice(t, { method: 'item/reasoning/summaryTextDelta', params: { ...base, summaryIndex, delta: 'X' } });
+    reduceNotice(t, { method: 'item/reasoning/summaryPartAdded', params: { ...base, summaryIndex } });
+  }
+  assert.equal(t.turns![0].items.length, 0);
+  assert.equal(t.turns![0].retryMessage, 'retrying');
+  reduceNotice(t, { method: 'item/reasoning/summaryPartAdded', params: { ...base, summaryIndex: 1 } });
+  reduceNotice(t, { method: 'item/reasoning/summaryTextDelta', params: { ...base, summaryIndex: 1, delta: 'B' } });
+  const beforeStart = t.turns![0].items[0];
+  assert.equal(beforeStart.type, 'reasoning');
+  assert.equal(beforeStart.summary?.[1], 'B');
+  // Late item/started with empty summary must not wipe already-received deltas.
+  reduceNotice(t, { method: 'item/started', params: { ...base, item: { id: 'r1', type: 'reasoning', summary: [] } } });
+  assert.equal(t.turns![0].items[0].summary?.[1], 'B');
+  reduceNotice(t, { method: 'item/reasoning/summaryTextDelta', params: { ...base, summaryIndex: 0, delta: 'A' } });
+  reduceNotice(t, { method: 'item/reasoning/summaryTextDelta', params: { ...base, summaryIndex: 1, delta: '2' } });
+  assert.deepEqual(t.turns![0].items[0].summary, ['A', 'B2']);
+  // Empty summary on item/completed keeps streamed text while non-empty completed summary replaces it.
+  reduceNotice(t, { method: 'item/completed', params: { ...base, item: { id: 'r1', type: 'reasoning', summary: [] } } });
+  assert.deepEqual(t.turns![0].items[0].summary, ['A', 'B2']);
+  reduceNotice(t, { method: 'item/completed', params: { ...base, item: { id: 'r1', type: 'reasoning', summary: ['A done', 'B2 done'] } } });
+  assert.equal(t.turns![0].items[0].viewerState, 'completed');
+  // Replayed deltas, late item/started, or late turn/started after completion must not duplicate text or regress state.
+  reduceNotice(t, { method: 'item/reasoning/summaryTextDelta', params: { ...base, summaryIndex: 1, delta: ' dup' } });
+  reduceNotice(t, { method: 'item/reasoning/summaryPartAdded', params: { ...base, summaryIndex: 2 } });
+  reduceNotice(t, { method: 'item/started', params: { ...base, item: { id: 'r1', type: 'reasoning', summary: [] } } });
+  reduceNotice(t, { method: 'turn/completed', params: { threadId: 't', turn: { id: 'turn', status: 'completed', items: [{ id: 'r1', type: 'reasoning', summary: [] }] } } });
+  reduceNotice(t, { method: 'turn/started', params: { threadId: 't', turn: { id: 'turn', status: 'inProgress', items: [{ id: 'r1', type: 'reasoning', summary: [] }] } } });
+  assert.deepEqual(t.turns![0].items[0].summary, ['A done', 'B2 done']);
+  assert.equal(t.turns![0].items[0].viewerState, 'completed');
+
+  // Missed item/completed is closed by completed turn/completed, whereas interrupted turn preserves running state.
+  const t2: Thread = { id: 't2', cwd: '/tmp', turns: [
+    { id: 'done', status: 'inProgress', items: [{ id: 'r2', type: 'reasoning', viewerState: 'running', summary: [null as unknown as string, 'part2'] }] },
+    { id: 'stop', status: 'inProgress', items: [{ id: 'r3', type: 'reasoning', viewerState: 'running', summary: ['partial'] }] },
+  ] };
+  reduceNotice(t2, { method: 'item/reasoning/summaryPartAdded', params: { threadId: 't2', turnId: 'done', itemId: 'r2', summaryIndex: 0 } });
+  assert.equal(t2.turns![0].items[0].summary?.[0], '');
+  reduceNotice(t2, { method: 'turn/completed', params: { threadId: 't2', turn: { id: 'done', status: 'completed', items: [{ id: 'r2', type: 'reasoning', summary: [] }] } } });
+  assert.equal(t2.turns![0].items[0].viewerState, 'completed');
+  assert.deepEqual(t2.turns![0].items[0].summary, ['', 'part2']);
+  reduceNotice(t2, { method: 'turn/completed', params: { threadId: 't2', turn: { id: 'stop', status: 'interrupted', items: [{ id: 'r3', type: 'reasoning', summary: [] }] } } });
+  assert.equal(t2.turns![1].items[0].viewerState, 'running');
+  assert.deepEqual(t2.turns![1].items[0].summary, ['partial']);
+});
 test('large SSE frames reach consuming clients, slow clients stay bounded, and only hashed assets are cached', { timeout: 15000 }, async () => {
   const dir = await mkdtemp('/tmp/viewer-transmission-');
   const staticDir = path.join(dir, 'static');
