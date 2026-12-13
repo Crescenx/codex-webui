@@ -1066,6 +1066,7 @@ summary:hover {
 }
 
 #approvals:has(.approval-lasting[open]) { max-height: 28vh; }
+#approvals:has(.approval-question) { max-height: min(58vh, 560px); }
 
 .approval {
   border: 1px solid #9a7a48;
@@ -1115,6 +1116,32 @@ summary:hover {
   margin-right: 8px;
   margin-top: 10px;
 }
+
+.approval-question fieldset { min-width: 0; margin: 14px 0 0; padding: 0; border: 0; }
+.approval-question legend { max-width: 100%; padding: 0; overflow-wrap: anywhere; font-size: 14px; }
+.approval-question textarea { min-height: 0; padding-block: 6px; }
+.approval-options, .approval-question .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 7px; }
+.approval-question .approval-actions { margin-top: 14px; }
+.approval-question .approval-actions button { margin: 0; }
+.approval-question .approval-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 11px;
+  border: 1px solid #9a7a4880;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.approval-option input { flex: none; margin: 0; accent-color: #e4bb7d; }
+.approval-question .approval-option:is([aria-pressed="true"], :has(:checked)) { border-color: #e4bb7d; background: #9a7a4838; }
+.approval :focus-visible { outline: 2px solid #f0cc92; outline-offset: 2px; }
 
 .question-card { padding: 18px; border: 1px solid var(--border-strong); border-radius: 11px; background: var(--bg-surface); font-family: var(--font-sans); font-size: 14px; }
 .question-card .question-state { margin: 0 0 14px; color: var(--status-attention); font-weight: 600; }
@@ -1545,6 +1572,8 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible,
 .directory-line button { flex: 0 0 auto; font-size: 12px; padding: 2px 6px; }
 .reading-area { flex: 1 1 160px; min-height: 160px; display: flex; flex-direction: column; position: relative; overflow: hidden; }
 .interaction-area { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; max-height: 55dvh; }
+.interaction-area:has(.approval-question) { max-height: none; }
+.reading-area:has(+ .interaction-area .approval-question) { flex-basis: 80px; min-height: 80px; }
 .auxiliary-panel { width: 360px; height: 100%; min-height: 0; border-left: 1px solid var(--border-medium); background: var(--bg-sidebar); display: flex; flex-direction: column; }
 .auxiliary-panel > aside { flex: 1; min-height: 0; }
 .auxiliary-tabs { display: flex; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); flex: 0 0 auto; }

@@ -75,11 +75,13 @@ test('queue flush preserves order and attachments, excludes received messages an
     const cookie = (await fetch(app.launchUrl, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0];
     const http = (url: string, data?: Obj) => fetch(app.origin + '/api' + url, { method: data === undefined ? 'GET' : 'POST', headers: { cookie, origin: app.origin, 'Content-Type': 'application/json' }, body: data === undefined ? undefined : JSON.stringify(data) });
     const { thread } = await (await http('/threads', { cwd: dir })).json(), route = `/threads/${thread.id}/turns`;
+    const { thread: source } = await (await http('/threads', { cwd: dir })).json();
+    const referenceIds = async () => (await (await http('/threads/' + thread.id)).json()).thread.turnReferences.map((r: Obj) => r.messageId).sort();
     const { turn } = await (await http(route, { text: 'hold-tool', attachments: [] })).json();
     const file = await (await fetch(app.origin + '/api/attachments?name=note.txt', { method: 'POST', headers: { cookie, origin: app.origin }, body: 'keep this attachment' })).json();
     const queue: Obj[] = [];
     for (let i = 0; i < 20; i++) {
-      const message = { text: `queued ${i}`, attachments: [file.id] };
+      const message = { text: `queued ${i}`, attachments: [file.id], references: i < 4 ? [{kind:'session',sourceThreadId:source.id}] : [] };
       const receipt = await (await http(route, { ...message, delivery: 'steer', expectedTurnId: turn.id })).json();
       queue.push({ ...message, id: receipt.messageId, turnId: turn.id });
     }
@@ -90,6 +92,7 @@ test('queue flush preserves order and attachments, excludes received messages an
     }
     assert.equal(interrupts, 0);
     failInterrupt = true; assert.equal((await http(route, flush)).status, 502); assert.equal(starts.length, 1); failInterrupt = false;
+    assert.deepEqual(await referenceIds(), queue.slice(0,4).map(q => q.id).sort());
     await call('mock/receiveQueued', { threadId: thread.id, turnId: turn.id, count: 1 });
     consumeOnInterrupt = 1;
     const response = await http(route, flush); assert.equal(response.status, 200);
@@ -98,6 +101,7 @@ test('queue flush preserves order and attachments, excludes received messages an
     assert.deepEqual(input.filter(i => String(i.text).startsWith('queued ')).map(i => i.text), queue.slice(2).map(q => q.text));
     assert.equal(input.filter(i => String(i.text).includes('note.txt')).length, 18);
     assert.equal(starts.at(-1)!.clientUserMessageId, 'batch-one');
+    assert.deepEqual(await referenceIds(), [queue[0].id, queue[1].id, 'batch-one'].sort());
     // A lost HTTP acknowledgement must not make an already-forwarded batch repeat.
     const newest = await (await http('/threads/' + thread.id)).json();
     const repeated = await http(route, { ...flush, expectedTurnId: newest.thread.turns.at(-1).id, queued: queue.map(q => ({ ...q, forwardedAs: ['batch-one', 'unconfirmed-retry'] })), batchId: 'batch-two' });
@@ -118,4 +122,81 @@ test('queue flush preserves order and attachments, excludes received messages an
     assert.equal((await http(thirdRoute, { text: 'after queue', attachments: [], delivery: 'flush', batchId: 'batch-idle', queued: [{ id: pending.messageId, turnId: thirdTurn, text: 'before draft', attachments: [] }] })).status, 200);
     assert.deepEqual((starts.at(-1)!.input as Obj[]).map(i => i.text), ['before draft', 'after queue']);
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('retract requires a supported, settled thread and a native receipt before deleting references', async () => {
+  const dir = await mkdtemp('/tmp/viewer-retract-');
+  const make = () => new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+  const adapter = make(), google = make(), call = google.call.bind(google);
+  const cancels: Obj[] = [];
+  let entered!: () => void, resume!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const resumed = new Promise<void>(resolve => { resume = resolve; });
+  let failure = '', timeout = false;
+  google.call = async (method, params = {}) => {
+    if (method === 'turn/steer' && timeout) throw Error('steer timed out');
+    if (method === 'turn/steer/cancel') {
+      cancels.push(params);
+      if (failure) throw Error(failure);
+      entered();
+      await resumed;
+    }
+    return call(method, params);
+  };
+  const app = await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter,antigravity:google});
+  try {
+    const cookie = (await fetch(app.launchUrl,{redirect:'manual'})).headers.get('set-cookie')!.split(';')[0];
+    const http = (route:string, data?:unknown) => fetch(app.origin+'/api/threads'+route, {
+      method:data === undefined ? 'GET' : 'POST', headers:{cookie,origin:app.origin,'content-type':'application/json'},body:JSON.stringify(data),
+    });
+    const ok = async (request:Promise<Response>) => {
+      const response = await request, data = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(data));
+      return data;
+    };
+    const source = (await ok(http('',{cwd:dir,model:'mock'}))).thread;
+    assert.equal(source.capabilities.retractSteer, false);
+    assert.equal((await http('/'+source.id+'/retract',{messageId:'queued'})).status, 400);
+    const target = (await ok(http('',{cwd:dir,model:'antigravity/mock'}))).thread;
+    assert.equal(target.capabilities.retractSteer, true);
+    const route = '/'+encodeURIComponent(target.id);
+    const retract = (messageId:unknown) => http(route+'/retract',{messageId});
+    for (const invalid of [undefined, null, 5, '', 'bad id', 'bad/id', 'x'.repeat(129)]) assert.equal((await retract(invalid)).status, 400);
+    const {turn} = await ok(http(route+'/turns',{text:'hold-tool',attachments:[]}));
+    const steer = (text:string, extra:Obj={}) => http(route+'/turns',{text,attachments:[],delivery:'steer',expectedTurnId:turn.id,...extra});
+    const {messageId} = await ok(steer('withdraw',{clientMessageId:'queued_1',references:[{kind:'session',sourceThreadId:source.id}]}));
+    const refs = async () => (await ok(http(route))).thread.turnReferences ?? [];
+    assert.equal((await refs())[0].messageId, messageId);
+    for (failure of ['Already Consumed','has ALREADY BEEN DELIVERED','other failure']) {
+      const response = await retract(messageId);
+      assert.equal(response.status, failure === 'other failure' ? 502 : 409);
+      assert.equal((await refs()).length, 1);
+    }
+    failure = '';
+    const pending = retract(messageId);
+    await started;
+    assert.equal((await retract(messageId)).status, 409);
+    resume();
+    assert.deepEqual(await ok(pending), {retracted:true,messageId});
+    const threadId = app.hybrid.native(target.id).slice(4);
+    assert.deepEqual(cancels.at(-1), {threadId,clientUserMessageId:messageId});
+    assert.deepEqual(await refs(), []);
+    const received = await ok(steer('received'));
+    await call('mock/receiveQueued',{threadId,turnId:app.hybrid.nativeTurn(app.hybrid.native(target.id),turn.id)});
+    await assert.rejects(call('turn/steer/cancel',{threadId,clientUserMessageId:received.messageId}), /queued message already consumed/);
+    assert.equal((await retract(received.messageId)).status, 409);
+    assert.equal(cancels.length, 4);
+    const stale = await ok(steer('stale',{references:[{kind:'session',sourceThreadId:source.id}]}));
+    await call('turn/steer/cancel',{threadId,clientUserMessageId:stale.messageId});
+    assert.equal((await retract(stale.messageId)).status, 409);
+    assert.equal((await refs())[0].messageId, stale.messageId);
+    await ok(http(route+'/interrupt',{}));
+    assert.deepEqual(await ok(retract(stale.messageId)), {retracted:true,stale:true,messageId:stale.messageId});
+    assert.deepEqual(await refs(), []);
+    const next = await ok(http(route+'/turns',{text:'hold-tool',attachments:[]}));
+    timeout = true;
+    assert.equal((await steer('uncertain',{expectedTurnId:next.turn.id})).status, 502);
+    assert.equal((await retract('other')).status, 409);
+    assert.equal(cancels.length, 6);
+  } finally { resume(); await app.stop(); await rm(dir,{recursive:true,force:true}); }
 });

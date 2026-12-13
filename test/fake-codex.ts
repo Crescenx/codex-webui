@@ -161,6 +161,20 @@ createInterface({ input: process.stdin }).on('line', line => {
     const item = { id: 'question-' + ++next, type: 'agentMessage', delivery: 'async' as const, questions: p.questions, text: p.questions.map((q: {title:string;options?:string[]}) => q.title + '\n' + (q.options || []).map(o => '- ' + o).join('\n')).join('\n\n') };
     turn.items.push(item); notice('item/completed', { threadId: t.id, turnId: turn.id, item }); return reply({ item });
   }
+  if (m.method === 'turn/steer/cancel' && t) {
+    for (const turn of t.turns || []) {
+      if (turn.items.some(item => item.type === 'userMessage' && item.clientId === p.clientUserMessageId))
+        return send({id:m.id,error:{message:'queued message already consumed'}});
+      const pending = queued.get(turn.id);
+      const index = pending?.findIndex(item => item.clientId === p.clientUserMessageId) ?? -1;
+      if (pending && index >= 0) {
+        pending.splice(index, 1);
+        if (!pending.length) queued.delete(turn.id);
+        return reply({clientUserMessageId:p.clientUserMessageId,status:'retracted'});
+      }
+    }
+    return send({id:m.id,error:{message:'unknown queued message'}});
+  }
   if (m.method === 'turn/steer' && t) {
     const turn = t.turns?.findLast(v => v.status === 'inProgress');
     if (!turn || turn.id !== p.expectedTurnId) return send({id:m.id,error:{message:'Active turn changed'}});
@@ -169,16 +183,22 @@ createInterface({ input: process.stdin }).on('line', line => {
       (recorded.steeredContext ??= []).push({messageId: p.clientUserMessageId, additionalContext: p.additionalContext});
     }
     const item = {id:'steer-'+ ++next,clientId:p.clientUserMessageId || null,type:'userMessage',content:p.input};
-    if (waiting.has('tool-'+turn.id)) queued.set(turn.id,[...queued.get(turn.id)||[],item]);
+    if (waiting.has('tool-'+turn.id)) {
+      const pending = queued.get(turn.id) || [];
+      pending.push(item);
+      queued.set(turn.id, pending);
+    }
     else {turn.items.push(item);notice('item/started',{threadId:t.id,turnId:turn.id,item});notice('item/completed',{threadId:t.id,turnId:turn.id,item});}
     return reply({turnId:turn.id});
   }
   if (m.method === 'mock/release' && t) { const key='tool-'+p.turnId, resume=waiting.get(key);waiting.delete(key);resume?.();return reply({}); }
   if (m.method === 'mock/receiveQueued' && t) {
     const turn = t.turns!.find(turn => turn.id === p.turnId)!;
-    for (const item of (queued.get(turn.id) || []).splice(0, p.count || 1)) {
+    const pending = queued.get(turn.id) || [];
+    for (const item of pending.splice(0, p.count || 1)) {
       turn.items.push(item as typeof turn.items[number]); notice('item/started', { threadId: t.id, turnId: turn.id, item }); notice('item/completed', { threadId: t.id, turnId: turn.id, item });
     }
+    if (!pending.length) queued.delete(turn.id);
     return reply({});
   }
   if(t && ['thread/settings/update','turn/settings/update'].includes(m.method)) {

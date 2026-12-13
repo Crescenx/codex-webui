@@ -41,7 +41,7 @@ export async function loadRemoteAccess(dataDir: string, override?: RemoteAccessC
   }
 }
 
-export type DownloadTicketPayload = { kind: 'file'; threadId: string; target: string } | { kind: 'attachment'; attachmentId: string };
+export type DownloadTicketPayload = { kind: 'file'; threadId: string; target: string; imageOnly?: boolean } | { kind: 'attachment'; attachmentId: string };
 
 export class DownloadTickets {
   private entries = new Map<string, { payload: DownloadTicketPayload; expiresAt: number }>();

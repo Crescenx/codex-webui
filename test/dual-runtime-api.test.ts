@@ -36,12 +36,17 @@ test('Viewer sends and switches back through the same model interface',async()=>
     assert.equal(input.additionalDirectories,undefined);
     await until(async()=>((await google.call('thread/read',{threadId:native.slice(4)})).thread as {status?:{type:string}}).status?.type==='idle');
     const held=await send('hold-tool','antigravity/mock');
+    const dropped=await http('/threads/'+parent.id+'/turns',{text:'withdraw on switched runtime',attachments:[],delivery:'steer',expectedTurnId:held.turn.id});
+    await http('/threads/'+parent.id+'/retract',{messageId:dropped.messageId});
+    assert.deepEqual(google.calls.findLast(c=>c.method==='turn/steer/cancel')?.params,{threadId:native.slice(4),clientUserMessageId:dropped.messageId});
+    assert.equal(codex.calls.some(c=>c.method==='turn/steer/cancel'),false);
     const steered=await http('/threads/'+parent.id+'/turns',{text:'google queued',attachments:[],delivery:'steer',expectedTurnId:held.turn.id});
     assert.equal(google.calls.findLast(c=>c.method==='turn/steer')?.params.threadId,native.slice(4));
     await google.call('mock/release',{threadId:native.slice(4),turnId:google.calls.findLast(c=>c.method==='turn/steer')!.params.expectedTurnId});
     await until(async()=>((await google.call('thread/read',{threadId:native.slice(4)})).thread as {status?:{type:string}}).status?.type==='idle');
     const googleHistory=(await google.call('thread/read',{threadId:native.slice(4)})).thread as {turns:{items:Obj[]}[]};
     assert.equal(googleHistory.turns.flatMap(t=>t.items).filter(i=>i.type==='userMessage'&&i.clientId===steered.messageId).length,1);
+    assert.equal(googleHistory.turns.flatMap(t=>t.items).some(i=>i.clientId===dropped.messageId),false);
     await send('继续','mock');
     assert.equal(app.hybrid.native(parent.id),parent.id);
     assert.equal(google.calls.filter(c=>c.method==='thread/start').length,1);

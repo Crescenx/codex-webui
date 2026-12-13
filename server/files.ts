@@ -104,6 +104,45 @@ export async function generatedImageFile(root: string, relative: string, allowed
   return { path: file, line: 1, column: 1, generated: true };
 }
 
+export function viewedImagePath(target: string, cwd: string): string | undefined {
+  if (!target || target.length > 4096 || /[\x00-\x1f\x7f]/.test(target)) return undefined;
+  if (/^[a-z][a-z\d+.-]*:/i.test(target) || target.startsWith('//')) return undefined;
+  const parts = target.split(path.sep);
+  if (parts.some((segment, index) => (index > 0 && !segment) || segment === '.' || segment === '..' || segment.startsWith('.'))) return undefined;
+  const resolved = path.resolve(cwd, target);
+  if (resolved.split(path.sep).some(segment => segment.startsWith('.'))) return undefined;
+  return resolved;
+}
+
+export async function viewedImageFile(requested: string, forbiddenRoots: readonly string[]) {
+  if (!path.isAbsolute(requested) || viewedImagePath(requested, path.sep) !== requested) {
+    throw new HttpError(403, '文件超出授权目录');
+  }
+  const forbidden = () => new HttpError(403, '不打开链接或非普通图片文件');
+  const missing = (error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') throw new HttpError(404, '图片不存在');
+    if (error.code === 'ENOTDIR' || error.code === 'ELOOP') throw forbidden();
+    throw error;
+  };
+  const info = await lstat(requested).catch(missing);
+  if (!info.isFile()) throw forbidden();
+  const canonical = await realpath(requested).catch(missing);
+  // Allow only an OS-level symlinked temp root (e.g. macOS /tmp -> /private/tmp), never a user symlink.
+  const canonicalTmp = await realpath(os.tmpdir()).catch(() => os.tmpdir());
+  const tmpPrefix = os.tmpdir().endsWith(path.sep) ? os.tmpdir() : os.tmpdir() + path.sep;
+  const expectedCanonical = requested.startsWith(tmpPrefix) && canonicalTmp !== os.tmpdir()
+    ? path.join(canonicalTmp, requested.slice(tmpPrefix.length))
+    : requested;
+  if (canonical !== expectedCanonical) throw forbidden();
+  if (canonical.split(path.sep).some(segment => segment.startsWith('.'))) {
+    throw new HttpError(403, '不打开隐藏或敏感配置文件');
+  }
+  if (forbiddenRoots.some(root => inside(root, canonical))) {
+    throw new HttpError(403, '不打开 Viewer 私有运行文件');
+  }
+  return { path: canonical, line: 1, column: 1, generated: true };
+}
+
 function requireImageMime(data: Buffer) {
   const mime = imageMime(data);
   if (!mime) throw new HttpError(415, '仅支持 PNG、JPEG、WebP、GIF 图片');

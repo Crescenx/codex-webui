@@ -56,6 +56,13 @@ test('approval reasons, scoped persistent choices and widescreen layout', async 
     inject({ command: 'sco --help', availableDecisions: ['accept', 'decline', 'cancel'] });
     await expect(card).toContainText('Codex 未提供具体原因'); await expect(card.locator('summary')).toHaveCount(0);
     await card.getByRole('button', { name: '拒绝', exact: true }).click(); await expect(card).toHaveCount(0);
+    inject({ questions: [{ id: 'plan', question: '执行计划？', isOther: false, options: [{ label: '执行' }, { label: '修改' }] }] }, 'item/tool/requestUserInput');
+    await expect(card).toContainText('Codex 需要你的输入');
+    await expect(card.locator('textarea')).toHaveCount(0);
+    await card.getByRole('button', { name: '执行', exact: true }).click();
+    await card.getByRole('button', { name: '提交回答' }).click();
+    await expect(card).toHaveCount(0);
+    expect(replies.at(-1)).toEqual({ answers: { plan: { answers: ['执行'] } } });
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -83,5 +90,85 @@ test('native MCP form and URL elicitations stay pending until submitted, decline
       await card.getByRole('button', { name: label, exact: true }).click(); await expect(card).toHaveCount(0);
       expect(responses.at(-1)).toEqual({ id: action, result: { action, content: null, _meta: null } });
     }
+  } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('Antigravity questions fit desktop and phone, preserve option order and cancel cleanly', async ({ page }) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'viewer-input-ui-'));
+  const make = () => new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
+  const google = make(), replies: Obj[] = [];
+  google.respond = (_, result) => { replies.push(result); };
+  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter: make(), antigravity: google });
+  try {
+    await page.goto(app.launchUrl);
+    const { thread } = await (await page.request.post(app.origin + '/api/threads', {
+      headers: { origin: app.origin }, data: { cwd: dir, model: 'antigravity/mock' },
+    })).json();
+    const questions = [
+      { id: 'format', header: '格式', question: '使用哪种格式？', options: [{ label: 'PDF', description: '打印版' }, { label: 'HTML' }] },
+      { id: 'sections', question: '包括哪些内容？', isMultiSelect: true, options: [{ label: '图表' }, { label: '附录' }] },
+    ];
+    const inject = (id: string, list: Obj[] = questions) => google.emit('request', {
+      id, method: 'item/tool/requestUserInput', params: { threadId: thread.nativeSessionId, questions: list },
+    });
+    const approvals = page.locator('#approvals'), card = approvals.locator('.approval-question');
+    const submit = card.getByRole('button', { name: '提交回答' });
+    for (const [width, height] of [[1920, 844], [1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await page.goto(app.origin + '/?width=' + width + '#' + thread.id);
+      await expect(page.locator('#send')).toBeEnabled();
+      if (width === 390) await expect(page.locator('.mobile-workspace')).toBeVisible();
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+        window.Notification = class {
+          static permission = 'granted';
+          constructor(text: string) { document.body.dataset.notification = text; }
+        } as unknown as typeof Notification;
+      });
+      inject('input-' + width);
+      await expect(card).toContainText('Antigravity 需要你的输入');
+      await expect(card).not.toContainText('Codex');
+      await expect(card.locator('legend')).toHaveCount(2);
+      await expect(card.locator('legend').first()).toBeInViewport({ ratio: 1 });
+      await expect(card.getByLabel('使用哪种格式？', { exact: true })).toBeInViewport({ ratio: 1 });
+      await expect(submit).toBeInViewport({ ratio: 1 });
+      await expect(card.getByRole('button', { name: '取消' })).toBeInViewport({ ratio: 1 });
+      expect(await approvals.evaluate(el => el.clientHeight)).toBeGreaterThan(height * 0.34);
+      expect(await approvals.evaluate(el => [document.documentElement, el, ...el.querySelectorAll('article, fieldset, .approval-option')]
+        .every(node => node.scrollWidth <= node.clientWidth))).toBe(true);
+      const pdf = card.getByRole('button', { name: /PDF\s*·\s*打印版/ });
+      await pdf.click();
+      await expect(pdf).toHaveAttribute('aria-pressed', 'true');
+      await expect(card.getByLabel('使用哪种格式？', { exact: true })).toHaveValue('PDF');
+      const charts = card.getByRole('checkbox', { name: '图表' }), appendix = card.getByRole('checkbox', { name: '附录' });
+      const before = await submit.boundingBox();
+      await appendix.check(); await charts.check();
+      await expect(appendix).toBeChecked();
+      expect(await submit.boundingBox()).toEqual(before);
+      await card.getByPlaceholder('补充或自定义回答（可选）').fill('  示例  ');
+      await submit.click();
+      await expect(card).toHaveCount(0);
+      expect(replies.at(-1)).toEqual({ answers: { format: { answers: ['PDF'] }, sections: { answers: ['图表', '附录', '示例'] } } });
+
+      await page.evaluate(() => { delete document.body.dataset.notification; });
+      inject('cancel-' + width, [{ ...questions[0], isOther: false }, { ...questions[1], options: [{ label: 'long'.repeat(100) }] }]);
+      await expect(page.locator('body')).toHaveAttribute('data-notification', 'Antigravity 需要你的输入');
+      await expect(card.locator('textarea')).toHaveCount(1);
+      await expect(card.locator('textarea')).toHaveValue('');
+      await expect(card.getByRole('checkbox')).not.toBeChecked();
+      await expect(pdf).toHaveAttribute('aria-pressed', 'false');
+      expect(await approvals.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await pdf.click();
+      await card.getByRole('button', { name: '取消' }).click();
+      await expect(card).toHaveCount(0);
+      expect(replies.at(-1)).toEqual({ answers: { format: { answers: [] }, sections: { answers: [] } } });
+    }
+    expect(replies).toHaveLength(6);
+    google.emit('request', { id: 'command', method: 'item/commandExecution/requestApproval', params: {
+      threadId: thread.nativeSessionId, command: 'pwd', availableDecisions: ['accept', 'decline'],
+    } });
+    await expect(approvals).toContainText('Antigravity 未提供具体原因');
+    await approvals.getByRole('button', { name: '拒绝', exact: true }).click();
+    await expect(approvals.locator('.approval')).toHaveCount(0);
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
 });

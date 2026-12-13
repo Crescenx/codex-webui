@@ -18,6 +18,19 @@ import { relativeSessionTime, sessionRuntimeLabel, sessionTrigger, shortDirector
 const emit = defineEmits<{ skills: [query?: string] }>();
 const props = defineProps<{ mobile?: boolean }>();
 const store = useViewer(), { current, draft, active, approvals, canSend } = store;
+const canRetract = computed(() => current.value?.capabilities?.retractSteer === true);
+const retractDisabled = computed(() => {
+  const d = draft.value;
+  return !d || d.retracting.size > 0 || d.sending || d.stopping || d.goalSaving || !!d.switching || d.uncertain || store.state.connection !== '已连接';
+});
+function isQueuedTurnRunning(q: { turnId: string }) {
+  return current.value?.turns?.some(t => t.id === q.turnId && t.status === 'inProgress');
+}
+function queuedStatus(q: { turnId: string }) {
+  const running = isQueuedTurnRunning(q);
+  if (canRetract.value) return running ? '已排队，等待模型接收' : '本轮已结束，尚未确认接收；可撤回或随下次发送';
+  return running ? '已提交给当前轮次，等待模型接收（Codex 不支持单独撤回，停止任务可放弃）' : '本轮已结束，后端未接收此消息';
+}
 async function downloadAttachment(attachmentId: string) {
   try {
     const ticket = await store.downloadTicket({ attachmentId });
@@ -92,7 +105,7 @@ const modelError = computed(() => catalog.value?.errors.load || catalog.value?.e
 const restrictedPlan = computed(() => desired.value?.mode==='plan' && model.value?.goalsInPlan===false);
 const modes = computed(() => (catalog.value?.modes || []).filter(m => modelSupportsMode(model.value, m.mode)));
 const unavailable = computed(() => !!draft.value?.switching || loading.value || store.state.hydrating || !catalog.value?.models.length || !catalog.value?.modes.length);
-const sendReason = computed(() => canSend.value ? active.value ? '保留当前执行；模型设置下轮生效' : props.mobile ? '发送消息' : 'Enter 发送 · Shift+Enter 换行' : draft.value?.uncertain ? '提交状态尚未确认，请先核对会话' : draft.value?.readError || (store.state.authExpired ? '登录已过期，请重新打开 Viewer' : store.contextBlocked.value ? '请选择支持实验上下文管理的模型' : store.state.hydrating ? '正在同步会话' : draft.value?.uploading ? '正在上传附件' : draft.value?.uploads.length ? '请重试或移除未完成的附件' : draft.value?.sending ? '正在提交消息' : draft.value?.stopping ? '正在停止任务' : draft.value?.goalSaving ? '正在保存 Goal' : active.value && current.value?.capabilities?.steer===false ? '当前后端不支持执行中追加，请等待完成或先停止' : store.state.restarting || store.state.restartPending ? '正在重启后端' : '等待会话与配置准备完成'));
+const sendReason = computed(() => canSend.value ? active.value ? '保留当前执行；模型设置下轮生效' : props.mobile ? '发送消息' : 'Enter 发送 · Shift+Enter 换行' : draft.value?.retracting.size ? '正在撤回消息' : draft.value?.uncertain ? '提交状态尚未确认，请先核对会话' : draft.value?.readError || (store.state.authExpired ? '登录已过期，请重新打开 Viewer' : store.contextBlocked.value ? '请选择支持实验上下文管理的模型' : store.state.hydrating ? '正在同步会话' : draft.value?.uploading ? '正在上传附件' : draft.value?.uploads.length ? '请重试或移除未完成的附件' : draft.value?.sending ? '正在提交消息' : draft.value?.stopping ? '正在停止任务' : draft.value?.goalSaving ? '正在保存 Goal' : active.value && current.value?.capabilities?.steer===false ? '当前后端不支持执行中追加，请等待完成或先停止' : store.state.restarting || store.state.restartPending ? '正在重启后端' : '等待会话与配置准备完成'));
 function change(field: 'model' | 'effort' | 'mode' | 'serviceTier', event: Event) {
   if (!desired.value) return;
   const value = (event.target as HTMLSelectElement).value;
@@ -176,14 +189,21 @@ function keydown(event: KeyboardEvent) {
     <details v-if="draft?.queued.length" id="queued-inputs" open>
       <summary>待接收消息 · {{ draft.queued.length }}</summary>
       <div v-for="q in draft.queued" :key="q.id" class="queued-input">
-        <span class="subtle">{{ current?.turns?.some(t => t.id === q.turnId && t.status === 'inProgress') ? '已排队，等待模型接收' : '接收尚未确认，内容保留在此' }}</span>
+        <span class="subtle">{{ queuedStatus(q) }}</span>
         <pre>{{ q.text }}</pre><span v-for="s in q.skills" :key="s.path">${{ s.name }} </span>
         <ReferenceCard v-for="r in q.references || []" :key="r.id" :reference="r" />
         <template v-for="a in q.attachments" :key="a.id">
           <button v-if="store.crossOrigin" type="button" class="quiet" @click="downloadAttachment(a.id)">{{ a.name }}</button>
           <a v-else :href="store.apiUrl('/attachments/' + a.id)" target="_blank" rel="noopener">{{ a.name }} </a>
         </template>
-        <button v-if="!current?.turns?.some(t => t.id === q.turnId && t.status === 'inProgress')" type="button" class="quiet" title="只移除此提示，不会撤回或重新发送消息" @click="store.dismissQueued(q.id)">清除此提示</button>
+        <template v-if="canRetract">
+          <button type="button" class="quiet" :disabled="retractDisabled" title="直接撤回此消息，不产生任何副作用" @click="store.retractQueued(q.id)">撤回</button>
+          <button type="button" class="quiet" :disabled="retractDisabled" title="撤回此消息并将内容放回输入框" @click="store.retractQueued(q.id, { restoreDraft: true })">撤回并编辑</button>
+        </template>
+        <template v-else-if="!isQueuedTurnRunning(q)">
+          <button type="button" class="quiet" :disabled="draft.sending || draft.stopping || draft.uncertain" title="只移除此提示，不会撤回或重新发送消息" @click="store.dismissQueued(q.id)">清除此提示</button>
+          <button type="button" class="quiet" :disabled="draft.sending || draft.stopping || draft.uncertain" @click="store.dismissQueued(q.id, { restoreDraft: true })">放回输入框</button>
+        </template>
       </div>
     </details>
     <div id="attachments"><span v-if="draft?.attachments.length || draft?.uploads.length" class="subtle">附件发送到：{{ store.hostName || '当前会话所在电脑' }}</span><span v-for="a in draft?.attachments || []" :key="a.id" class="attachment"><img v-if="a.mime.startsWith('image/')" :crossorigin="store.crossOrigin ? 'anonymous' : undefined" :src="store.apiUrl('/attachments/' + a.id)" :alt="a.name">{{ a.name }}<button type="button" class="quiet" :aria-label="'移除附件 ' + a.name" @click="store.removeAttachment(a.id)">×</button></span><span v-for="upload in draft?.uploads || []" :key="upload.id" class="attachment" :data-upload-id="upload.id"><span>{{ upload.file.name }} <small role="status">{{ { pending: '等待上传', uploading: '正在上传', failed: '上传失败', unknown: '上传结果未知' }[upload.status] }}</small><small v-if="upload.error" role="alert"> · {{ upload.error }}</small></span><button v-if="upload.status === 'failed' || upload.status === 'unknown'" type="button" class="quiet" :aria-label="'重新上传 ' + upload.file.name" @click="store.retryUpload(upload.id)">重新上传</button><button type="button" class="quiet" :disabled="upload.status === 'uploading'" :aria-label="'移除待上传附件 ' + upload.file.name" @click="store.removeUpload(upload.id)">×</button></span></div>
@@ -210,8 +230,8 @@ function keydown(event: KeyboardEvent) {
     <label class="sr-only" for="prompt">消息</label><textarea id="prompt" ref="prompt" :value="draft?.text || ''" rows="3" :placeholder="mobile ? '发送消息，继续这项任务…' : '描述任务，输入 $ 查找技能、@ 引用会话，或粘贴文件…'" :aria-controls="sessionSuggestionsOpen && sessionCandidates.length ? 'session-candidates' : suggestionsOpen ? 'skill-candidates' : undefined" :aria-activedescendant="sessionSuggestionsOpen && sessionCandidates[candidate] ? 'session-candidate-' + candidate : suggestionsOpen ? 'skill-candidate-' + candidate : undefined" aria-autocomplete="list" @input="edit" @click="trackCaret" @keyup.left="trackCaret" @keyup.right="trackCaret" @keyup.home="trackCaret" @keyup.end="trackCaret" @compositionstart="composing = true" @compositionend="composing = false; trackCaret()" @blur="suggest = false" @keydown="keydown" @paste="paste"></textarea></div>
     <div class="composer-actions"><button id="attach" type="button" class="quiet" title="添加附件" @click="files?.click()">＋ 附件</button><input id="files" ref="files" type="file" multiple hidden @change="upload">
       <button type="button" class="quiet" :disabled="!current" @click="sessionPicker?.show()">＋ 引用</button>
-      <span id="hint" :class="{ running: active && !approvals.length }">{{ draft?.stopping ? '正在停止…' : draft?.sending ? '正在提交…' : draft?.uploading ? '正在上传…' : active ? approvals.length ? '等待审批 / 回答；可追加消息或打断' : mobile ? '正在执行，可追加消息' : 'Enter 排队追加 · Shift+Enter 换行' : mobile ? '' : 'Enter 发送 · Shift+Enter 换行' }}</span>
-      <button id="stop" type="button" class="quiet" :hidden="!active && current?.goal?.status !== 'active'" :disabled="draft?.sending || draft?.stopping || draft?.goalSaving || draft?.uncertain" :title="current?.goal?.status === 'active' ? '暂停 Goal 并停止当前轮次' : '停止当前轮次'" @click="store.interrupt()">■ 停止</button>
+      <span id="hint" :class="{ running: active && !approvals.length }">{{ draft?.retracting.size ? '正在撤回…' : draft?.stopping ? '正在停止…' : draft?.sending ? '正在提交…' : draft?.uploading ? '正在上传…' : active ? approvals.length ? '等待审批 / 回答；可追加消息或打断' : mobile ? '正在执行，可追加消息' : 'Enter 排队追加 · Shift+Enter 换行' : mobile ? '' : 'Enter 发送 · Shift+Enter 换行' }}</span>
+      <button id="stop" type="button" class="quiet" :hidden="!active && current?.goal?.status !== 'active'" :disabled="draft?.sending || draft?.stopping || draft?.goalSaving || draft?.uncertain || !!draft?.retracting.size" :title="current?.goal?.status === 'active' ? '暂停 Goal 并停止当前轮次' : '停止当前轮次'" @click="store.interrupt()">■ 停止</button>
       <button v-if="active && (!mobile || draft?.queued.length || draft?.text.trim() || draft?.attachments.length || draft?.references.length)" id="send-interrupt" type="button" class="quiet" :disabled="!canSend || store.contextBlocked.value || (!draft?.queued.length && !draft?.text.trim() && !draft?.attachments.length && !draft?.references.length)" title="停止当前任务，将全部待接收消息和输入框内容按顺序一起发送" @click="store.send('interrupt')">{{ draft?.queued.length ? '打断并发送全部' : '打断并发送' }}</button>
       <button id="send" type="submit" :disabled="!canSend" :title="sendReason">{{ active ? '排队追加 ↑' : draft?.queued.length ? '发送全部 ↑' : '发送 ↑' }}</button>
     </div>

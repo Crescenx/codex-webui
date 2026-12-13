@@ -28,7 +28,7 @@ import { HttpError, secret, equal, inside, directory, bytes, Uploads } from './s
 import { loadPublicOrigin, normalizePublicOrigin } from './public-origin.ts';
 import { DownloadTickets, loadRemoteAccess } from './remote-access.ts';
 import type { DownloadTicketPayload, RemoteAccessConfig } from './remote-access.ts';
-import { projectRoot, localFile, generatedImageTarget, generatedImageFile, openDownloadFile, fileImageMime, previewFile, imageFile, openDefault, directoryPath, pickDirectory } from './files.ts';
+import { projectRoot, localFile, generatedImageTarget, generatedImageFile, viewedImagePath, viewedImageFile, openDownloadFile, fileImageMime, previewFile, imageFile, openDefault, directoryPath, pickDirectory } from './files.ts';
 import { approvalChoices } from '../shared/approvals.ts';
 import { contextKey, contextModels, contextReason, readContextChoice, saveContextChoice } from './context.ts';
 import { Watchdogs, watchdogConfig, watchdogInput, watchdogTimeZone } from './watchdogs.ts';
@@ -114,6 +114,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
   await mkdir(options.runtimeDir, { recursive: true, mode: 0o700 }); await chmod(options.runtimeDir, 0o700);
   const privateRuntime = await realpath(options.runtimeDir);
   await mkdir(options.dataDir, { recursive: true, mode: 0o700 });
+  const privateData = await realpath(options.dataDir);
   const hostConfig = await loadHosts(options.dataDir);
   const hosts = new Hosts(hostConfig, options.hostTransport);
   Object.assign(hosts.self, {
@@ -1056,6 +1057,42 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     watchdogs: { token: watchdogToken, tools: watchdogTools, instructions: watchdogInstructions, call: watchdogTool, launch: watchdogLaunch },
   };
 
+  const viewedHistoryReads = new Map<string, Promise<Thread>>();
+  function readThreadHistory(id: string): Promise<Thread> {
+    const existing = viewedHistoryReads.get(id);
+    if (existing) return existing;
+    const job = adapter.call('thread/read', { threadId: id, includeTurns: true })
+      .then(result => threadFrom(result.thread))
+      .finally(() => { if (viewedHistoryReads.get(id) === job) viewedHistoryReads.delete(id); });
+    viewedHistoryReads.set(id, job);
+    return job;
+  }
+
+  function hasViewedImage(turns: readonly Turn[] | undefined, cwd: string, requested: string): boolean {
+    if (!turns) return false;
+    for (const turn of turns) {
+      for (const item of turn.items || []) {
+        if (item.type !== 'imageView' || typeof item.path !== 'string') continue;
+        if (viewedImagePath(item.path, cwd) === requested) return true;
+      }
+    }
+    return false;
+  }
+
+  async function threadViewedImage(logicalId: string, threadId: string, thread: Thread, requested: string): Promise<boolean> {
+    const cwd = thread.cwd;
+    if (hasViewedImage(thread.turns, cwd, requested)) return true;
+    const isHybrid = hybrid.has(logicalId);
+    const nativeId = isHybrid ? hybrid.native(logicalId) : threadId;
+    if (isHybrid && hasViewedImage(hybrid.contextSource(logicalId).turns, cwd, requested)) return true;
+    const liveNative = threads.get(nativeId);
+    if (hasViewedImage(liveNative?.turns, cwd, requested)) return true;
+    if (threadId !== nativeId && hasViewedImage(threads.get(threadId)?.turns, cwd, requested)) return true;
+    if (nativeId.startsWith('antigravity:')) return false;
+    const loaded = await readThreadHistory(nativeId).catch(() => undefined);
+    return hasViewedImage(loaded?.turns, cwd, requested);
+  }
+
   async function authorizedProjectFile(threadId: string, target: string, allowGenerated = false): Promise<{ path: string; line: number; column: number; generated?: boolean }> {
     const logicalId = hybrid.logical(threadId);
     const thread = await readThread(threadId);
@@ -1077,10 +1114,17 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       if (inside(privateRuntime, file.path)) throw new HttpError(403, '不打开 Viewer 私有运行文件');
       return file;
     }
-    const file = await localFile(target, thread.cwd, roots);
-    if (inside(privateRuntime, file.path)) throw new HttpError(403, '不打开 Viewer 私有运行文件');
-    if (layouts.some(layout => inside(path.join(canonicalHome, layout), file.path))) {
-      throw new HttpError(403, '会话图片需要授权');
+    let file: { path: string; line: number; column: number; generated?: boolean };
+    try {
+      file = await localFile(target, thread.cwd, roots);
+    } catch (error) {
+      if (!allowGenerated || !(error instanceof HttpError) || error.status !== 403) throw error;
+      const requested = viewedImagePath(target, thread.cwd);
+      if (!requested || !await threadViewedImage(logicalId, threadId, thread, requested)) throw error;
+      return viewedImageFile(requested, [privateRuntime, privateData, canonicalHome]);
+    }
+    if (inside(privateRuntime, file.path) || inside(privateData, file.path) || inside(canonicalHome, file.path)) {
+      throw new HttpError(403, '不打开 Viewer 私有运行文件');
     }
     return file;
   }
@@ -1191,7 +1235,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       throw new HttpError(405, '机器配置请在本机 hosts.json 中修改');
     }
     if(pluginVault) {
-      const safe=/^\/api\/(?:events|usage|watchdogs|runtimes|controls|thread-options|directories(?:\/pick)?|threads(?:\/[^/]+(?:\/(?:open|turns|interrupt|recover|operations|name|archive|subagents(?:\/stop)?|goal(?:\/clear)?))?)?|requests\/[^/]+|files\/(?:preview|image|open|reveal)|attachments|vault\/binding)$/.test(p);
+      const safe=/^\/api\/(?:events|usage|watchdogs|runtimes|controls|thread-options|directories(?:\/pick)?|threads(?:\/[^/]+(?:\/(?:open|turns|interrupt|retract|recover|operations|name|archive|subagents(?:\/stop)?|goal(?:\/clear)?))?)?|requests\/[^/]+|files\/(?:preview|image|open|reveal)|attachments|vault\/binding)$/.test(p);
       if(!safe || p==='/api/usage' && req.method!=='GET' || p==='/api/watchdogs' && req.method!=='GET')throw new HttpError(403,'此操作不支持从插件调用');
       if(url.searchParams.has('cwd'))await directory(string(url.searchParams.get('cwd')),roots);
       const threadId=p === '/api/threads/search' ? undefined : /^\/api\/threads\/([^/]+)/.exec(p)?.[1] || url.searchParams.get('threadId');
@@ -1545,7 +1589,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
           if (!(await handle.stat()).isFile()) throw new HttpError(400, '仅支持下载普通文件');
           if (file.generated) await fileImageMime(handle, true);
         } finally { await handle.close(); }
-        const issued = downloadTickets.issue({ kind: 'file', threadId: b.threadId, target: b.target });
+        const issued = downloadTickets.issue({ kind: 'file', threadId: b.threadId, target: b.target, ...(file.generated ? { imageOnly: true } : {}) });
         return json(res, { ...issued, url: '/api/files/download?ticket=' + encodeURIComponent(issued.ticket) });
       }
       if (typeof b.attachmentId === 'string') {
@@ -1558,6 +1602,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
     if((['/api/files/preview','/api/files/image','/api/files/download'].includes(p) && req.method==='GET')||(['/api/files/open','/api/files/reveal'].includes(p) && req.method==='POST')) {
       const b=ticketPayload?.kind==='file'?ticketPayload:req.method==='POST'?await body(req):{threadId:url.searchParams.get('threadId'),target:url.searchParams.get('target')};
       const file=await authorizedProjectFile(string(b.threadId),string(b.target),p==='/api/files/image'||p==='/api/files/download');
+      if(ticketPayload?.kind==='file' && ticketPayload.imageOnly && !file.generated) throw new HttpError(403,'会话图片需要授权');
       if(p==='/api/files/download') {
         const handle=await openDownloadFile(file);
         try {
@@ -1696,7 +1741,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
         throw error;
       } finally { releaseThread(t.id); }
     }
-    const match = /^\/api\/threads\/([^/]+)(?:\/(open|turns|interrupt|name|archive))?$/.exec(p);
+    const match = /^\/api\/threads\/([^/]+)(?:\/(open|turns|interrupt|retract|name|archive))?$/.exec(p);
     if (match) {
       let id = decodeURIComponent(match[1]); const action = match[2];
       if(req.method==='POST' && action==='archive'){
@@ -1869,14 +1914,23 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
             additionalContext = {...additionalContext, 'viewer:references': {kind: 'application', value: contextValue}};
             return items;
           }
-          function recordReferences(messageId: string, items: TurnReferenceItem[]) {
-            if (!items.length) return;
-            try { references.record(hybrid.logical(id), messageId, items); }
-            catch (error) {
+          function recordReferences(messageId: string, items: TurnReferenceItem[], superseded: typeof batches = []) {
+            const logical = hybrid.logical(id);
+            let changed = false;
+            try {
+              if (items.length) {
+                references.record(logical, messageId, items);
+                changed = true;
+              }
+              for (const batch of superseded) {
+                if (batch.message.id !== messageId && references.remove(logical, batch.message.id)) changed = true;
+              }
+            } catch (error) {
               console.warn('Could not save references for an accepted turn', error);
               return '消息已发送，引用卡片未保存';
+            } finally {
+              if (changed) publish('viewer/referencesChanged', { threadId: id, turnReferences: referenceDisplay(logical).turnReferences ?? [] });
             }
-            publish('viewer/referencesChanged', {threadId: id, ...referenceDisplay(hybrid.logical(id))});
           }
           if(b.vaultContext!==undefined)throw new HttpError(400,'自动阅读上下文已停用，请将文件链接或选区填入消息');
           const vaultContext=vaultEnvironmentContext(cwd);
@@ -1911,7 +1965,7 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
             : refItems.length ? (typeof b.clientMessageId === 'string' ? b.clientMessageId : randomUUID()) : undefined;
           if (!input.length && refItems.length) input = [{type:'text', text:'', text_elements:[]}];
           const result = await startTurn(t, input, settings, messageId, reviewer, additionalContext, carried.length > 0);
-          const referenceWarning = messageId ? recordReferences(messageId, refItems) : undefined;
+          const referenceWarning = messageId ? recordReferences(messageId, refItems, remaining) : undefined;
           let goalWarning: string | undefined;
           if (resumeGoal) {
             try {
@@ -1934,6 +1988,34 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
           throw error;
         } finally { releaseThread(id); }
       }
+      if (req.method === 'POST' && action === 'retract') {
+        const { messageId } = await body(req);
+        if (typeof messageId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(messageId)) throw new HttpError(400, '无效消息 ID');
+        const t = await openThread(id);
+        await directory(t.cwd, roots);
+        if (t.capabilities?.retractSteer !== true) throw new HttpError(400, '当前后端不支持撤回已提交的追加消息');
+        const logical = hybrid.logical(id);
+        if (busy.has(id) || uncertain.has(id) || t.executionUncertain || hybrid.uncertain(logical)) throw new HttpError(409, '会话正在处理其他请求，请稍后重试');
+        busy.add(id);
+        try {
+          const consumed = () => new HttpError(409, '消息已被模型接收，无法撤回');
+          if (t.turns?.some(turn => turn.items.some(item => item.type === 'userMessage' && item.clientId === messageId))) throw consumed();
+          let stale = false;
+          try {
+            const result = await adapter.call('turn/steer/cancel', { threadId: id, clientUserMessageId: messageId });
+            if (result.status !== 'retracted' || result.clientUserMessageId !== messageId) throw new HttpError(502, '后端未确认撤回此消息');
+          } catch (error) {
+            if (error instanceof Error && /already consumed|already been delivered/i.test(error.message)) throw consumed();
+            if (!(error instanceof Error && /unknown queued message/i.test(error.message))) throw error;
+            if (t.turns?.some(turn => turn.status === 'inProgress')) throw new HttpError(409, '未找到排队消息，请刷新会话确认接收状态');
+            stale = true;
+          }
+          if (references.remove(logical, messageId)) {
+            publish('viewer/referencesChanged', { threadId: id, turnReferences: referenceDisplay(logical).turnReferences ?? [] });
+          }
+          return json(res, { retracted: true, messageId, ...(stale && { stale }) });
+        } finally { releaseThread(id); }
+      }
       if (req.method === 'POST' && action === 'interrupt') {
         const t = await openThread(id);
         if (busy.has(id)) throw new HttpError(409, '正在提交消息，请稍后停止');
@@ -1953,12 +2035,23 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       let result: Obj = choice.result;
       if (request.method === 'mcpServer/elicitation/request') result = elicitationResponse(request.params, decision, object(b.answers ?? {}));
       if (request.method === 'item/tool/requestUserInput') {
-        const answers: Obj = {}; const submitted = object(b.answers ?? {});
-        for (const raw of request.params.questions as unknown[] || []) {
-          const q = object(raw); const answer = submitted[string(q.id)];
-          if (decision === 'accept' && (typeof answer !== 'string' || answer.length > 10_000)) throw new HttpError(400, '请回答所有问题');
-          answers[string(q.id)] = { answers: decision === 'accept' ? [answer] : [] };
-        }
+        const submitted = decision === 'accept' ? object(b.answers ?? {}) : {};
+        const questions = request.params.questions as unknown[] || [];
+        const answers = Object.fromEntries(questions.map(raw => {
+          const q = object(raw), id = string(q.id);
+          if (decision !== 'accept') return [id, { answers: [] }];
+          const answer = submitted[id], values: unknown[] = Array.isArray(answer) ? answer : [answer];
+          if (q.isMultiSelect !== true && values.length !== 1) throw new HttpError(400, '请回答所有问题');
+          const unique = new Set<string>();
+          for (const value of values) {
+            if (typeof value !== 'string') throw new HttpError(400, '请回答所有问题');
+            if (!value.trim() || unique.has(value)) continue;
+            if (value.length > 10_000) throw new HttpError(400, '请回答所有问题');
+            unique.add(value);
+          }
+          if (!unique.size) throw new HttpError(400, '请回答所有问题');
+          return [id, { answers: [...unique] }];
+        }));
         result = { answers };
       }
       adapter.respond(request.rpcId, result); pending.delete(request.id); publish('viewer/requestResolved', { id: request.id,threadId:request.rootThreadId?hybrid.logical(request.rootThreadId):request.params.threadId }); return json(res, { ok: true });

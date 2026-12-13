@@ -68,3 +68,88 @@ test('running composer can queue or interrupt, preserves failed drafts and fits 
     expect(snapshot.thread.turns.map((t:{status:string})=>t.status)).toEqual(['completed','interrupted','completed','interrupted','completed']);
   } finally {await app.stop();await rm(dir,{recursive:true,force:true});}
 });
+
+for (const runtime of ['antigravity', 'codex']) test(runtime+' queue actions respect native cancellation before and after interrupt', async ({page}) => {
+  const dir = await mkdtemp('/tmp/viewer-retract-ui-');
+  const make = () => new AppServer({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+  const google = runtime === 'antigravity';
+  const app = await serve({staticDir,roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter:make(),antigravity:make()});
+  try {
+    await page.goto(app.launchUrl);
+    const response = await page.request.post(app.origin+'/api/threads',{headers:{origin:app.origin},data:{cwd:dir,model:google?'antigravity/mock':'mock'}});
+    expect(response.ok()).toBe(true);
+    const {thread} = await response.json();
+    await page.goto(app.origin+'/#'+thread.id);
+    const prompt = page.locator('#prompt'), send = page.locator('#send'), queue = page.locator('#queued-inputs');
+    const submit = async (text:string) => {
+      await expect(send).toBeEnabled();
+      await prompt.fill(text);
+      await send.click();
+      await expect(prompt).toHaveValue('');
+    };
+    const button = (name:string) => queue.getByRole('button',{name,exact:true});
+    const retract = async (name:string, stale = false) => {
+      const result = page.waitForResponse(r => r.url().endsWith('/retract') && r.request().method() === 'POST');
+      await button(name).click();
+      const receipt = await result;
+      expect(receipt.ok()).toBe(true);
+      expect(await receipt.json()).toEqual({retracted:true,messageId:receipt.request().postDataJSON().messageId,...(stale && {stale})});
+      await expect(queue).toHaveCount(0);
+    };
+    await submit('hold-tool');
+    await expect(page.locator('#stop')).toBeVisible();
+    await submit('first pending');
+    if (google) {
+      await expect(queue).toContainText('已排队，等待模型接收');
+      await expect(button('清除此提示')).toHaveCount(0);
+      await expect(button('撤回并编辑')).toBeVisible();
+      await submit('another pending');
+      let resume!: () => void;
+      const held = new Promise<void>(resolve => { resume = resolve; });
+      await page.route('**/retract', async route => { await held; await route.continue(); }, {times:1});
+      await button('撤回').first().click();
+      try {
+        for (const name of ['撤回','撤回并编辑']) {
+          await expect(button(name)).toHaveCount(2);
+          await expect(button(name).first()).toBeDisabled();
+          await expect(button(name).last()).toBeDisabled();
+        }
+        await expect(send).toBeDisabled();
+        await expect(send).toHaveAttribute('title','正在撤回消息');
+        await expect(page.locator('#hint')).toHaveText('正在撤回…');
+      } finally { resume(); }
+      await expect(queue).not.toContainText('first pending');
+      await retract('撤回');
+    } else {
+      await expect(queue).toContainText('已提交给当前轮次，等待模型接收（Codex 不支持单独撤回，停止任务可放弃）');
+      await expect(queue.getByRole('button')).toHaveCount(0);
+    }
+    await submit('second pending');
+    await page.setViewportSize({width:390,height:844});
+    await page.reload();
+    await expect(queue).toContainText('second pending');
+    await expect(page.locator('.mobile-workspace')).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+    await expect(send).toBeEnabled();
+    await page.locator('#stop').click();
+    await expect(page.locator('#stop')).toBeHidden();
+    await prompt.fill('new work');
+    if (google) {
+      await expect(queue).toContainText('本轮已结束，尚未确认接收；可撤回或随下次发送');
+      await expect(button('清除此提示')).toHaveCount(0);
+      await expect(button('撤回')).toBeVisible();
+      await retract('撤回并编辑', true);
+    } else {
+      await expect(queue).toContainText('本轮已结束，后端未接收此消息');
+      await expect(button('撤回')).toHaveCount(0);
+      await button('清除此提示').first().click();
+      await expect(queue).not.toContainText('first pending');
+      await button('放回输入框').click();
+      await expect(queue).toHaveCount(0);
+    }
+    await expect(prompt).toHaveValue('second pending\nnew work');
+    await page.reload();
+    await expect(prompt).toHaveValue('second pending\nnew work');
+    await expect(queue).toHaveCount(0);
+  } finally { await app.stop(); await rm(dir,{recursive:true,force:true}); }
+});

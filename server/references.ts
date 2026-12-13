@@ -22,6 +22,9 @@ export class References {
   record(target: string, messageId: string, references: TurnReferenceItem[]) {
     this.db.prepare('INSERT OR REPLACE INTO turn_references VALUES(?,?,?)').run(target, messageId, JSON.stringify(references));
   }
+  remove(target: string, messageId: string) {
+    return this.db.prepare('DELETE FROM turn_references WHERE target=? AND message_id=?').run(target, messageId).changes > 0;
+  }
   data(target: string): ReferenceData {
     const turns = new Map<string, TurnReferences>();
     for (const row of this.db.prepare('SELECT message_id,data FROM turn_references WHERE target=?').iterate(target)) {

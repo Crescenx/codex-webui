@@ -85,3 +85,46 @@ test('HTTP grants only server-proposed rules and preserves the configured approv
     assert.equal((await http('/requests/' + id, { decision: 'rememberCommand' })).status, 409);
   } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
 });
+
+test('HTTP requestUserInput validates each question and forwards only native answer lists', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'viewer-answers-'));
+  const adapter = new AppServer({ command: process.execPath, args: [path.resolve('test/fake-codex.ts')] });
+  const replies: Obj[] = [];
+  adapter.respond = (_, result) => { replies.push(result); };
+  const app = await serve({ roots: [dir], dataDir: dir + '/data', runtimeDir: dir + '/run', port: 0, adapter });
+  try {
+    const login = await fetch(app.launchUrl, { redirect: 'manual' });
+    const headers = { cookie: login.headers.get('set-cookie')!.split(';')[0], origin: app.origin, 'content-type': 'application/json' };
+    const post = (route: string, body: Obj) => fetch(app.origin + '/api/' + route, { method: 'POST', headers, body: JSON.stringify(body) });
+    const { thread } = await (await post('threads', { cwd: dir })).json();
+    const questions = [{ id: 'one', question: 'Choose one' }, { id: 'many', question: 'Choose several', isMultiSelect: true }];
+    async function inject() {
+      adapter.emit('request', { id: 'input-' + replies.length, method: 'item/tool/requestUserInput', params: { threadId: thread.id, questions } });
+      const { requests } = await (await fetch(app.origin + '/api/threads/' + thread.id, { headers })).json();
+      return 'requests/' + requests[0].id;
+    }
+    const route = await inject(), long = 'x'.repeat(10_000);
+    for (const invalid of [
+      { one: '' }, { one: '  ' }, { one: [] }, { one: [' '] }, { one: ['a', 'b'] }, { one: long + '!' },
+      { many: undefined }, { many: [] }, { many: [' ', ''] }, { many: ' ' }, { many: ['a', 2] },
+      { many: [long + '!'] },
+    ]) {
+      const response = await post(route, { decision: 'accept', answers: { one: 'a', many: ['b'], ...invalid } });
+      assert.equal(response.status, 400);
+      assert.match(await response.text(), /请回答所有问题/);
+      assert.equal(replies.length, 0);
+    }
+    assert.equal((await post(route, { decision: 'accept', answers: { one: 'a', many: ['b', ' ', 'c', 'b', 'write-in'], extra: 'ignore' } })).status, 200);
+    assert.deepEqual(replies[0], { answers: { one: { answers: ['a'] }, many: { answers: ['b', 'c', 'write-in'] } } });
+    assert.equal((await post(await inject(), { decision: 'accept', answers: { one: ['a'], many: 'b' } })).status, 200);
+    assert.deepEqual(replies[1], { answers: { one: { answers: ['a'] }, many: { answers: ['b'] } } });
+    const boundary = [long, 'y'.repeat(10_000), 'z'.repeat(10_000)];
+    assert.equal((await post(await inject(), { decision: 'accept', answers: { one: long, many: [...boundary, long] } })).status, 200);
+    assert.deepEqual(replies[2], { answers: { one: { answers: [long] }, many: { answers: boundary } } });
+    for (const decision of ['decline', 'cancel']) {
+      assert.equal((await post(await inject(), { decision, answers: { one: 'a', many: ['b'] } })).status, 200);
+      assert.deepEqual(replies.at(-1), { answers: { one: { answers: [] }, many: { answers: [] } } });
+    }
+    assert.equal(replies.length, 5);
+  } finally { await app.stop(); await rm(dir, { recursive: true, force: true }); }
+});

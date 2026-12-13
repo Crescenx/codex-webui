@@ -4,6 +4,7 @@ import { createViewerStore } from '../web/store.ts';
 import { createClient } from '../web/api.ts';
 import type { Snapshot, Update } from '../web/api.ts';
 import { usageFrom } from '../shared/protocol.ts';
+import { runtimeCapabilities } from '../shared/runtime.ts';
 import type { Item, Thread } from '../shared/protocol.ts';
 
 function deferred<T>() { let resolve!: (value: T) => void, reject!: (error: unknown) => void; const promise = new Promise<T>((a,b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
@@ -1201,4 +1202,107 @@ test('read-only historical threads preserve drafts and never send',async()=>{
   const opening=h.store.selectThread('a');h.pending[0].job.resolve({...snapshot('a'),thread:{...snapshot('a').thread,readOnly:true}});await opening;await tick();
   h.store.setText('keep this draft');assert.equal(h.store.canSend.value,false);assert.equal(await h.store.send(),false);assert.equal(h.store.draft.value?.text,'keep this draft');
  }finally{h.store.dispose();}
+});
+
+test('retraction restores queued content before live edits, deduplicates resources and reconciles a lost race', async () => {
+  const entry = (id:string, resources:string[]) => ({
+    id, text:id, turnId:'running',
+    attachments:resources.map(id => ({id,name:id,mime:'text/plain',size:1})),
+    skills:resources.map(path => ({path,name:path,description:'',enabled:true})),
+    references:resources.map(id => ({id,kind:'session',sourceThreadId:id,title:id})),
+  });
+  const queue = [entry('discard',[]),entry('later',['shared','new']),entry('earlier',['old','shared']),entry('consumed',[])];
+  queue[2].references[1].id = 'same-session-another-card';
+  const saved = new Map([['viewer-queued:a',JSON.stringify(queue)]]);
+  const live = thread('a');
+  live.runtimeId = 'antigravity';
+  live.capabilities = runtimeCapabilities('antigravity');
+  live.status = {type:'active'};
+  live.turns = [{id:'running',status:'inProgress',items:[]}];
+  const h = setup(null,{saved,records:[live]});
+  try {
+    await select(h,'a');
+    const {store} = h;
+    store.dismissQueued('discard');
+    assert.equal(store.draft.value!.queued.length,4);
+    const draft = store.draft.value!;
+    const saving = store.saveGoal(null);
+    assert.equal(await store.retractQueued('discard'),false);
+    h.pending.at(-1)!.job.resolve({});
+    await tick();
+    h.pending.at(-1)!.job.resolve({...snapshot('a'),thread:live});
+    assert.equal(await saving,true);
+    const failed = store.retractQueued('discard', {restoreDraft:true});
+    h.pending.at(-1)!.job.reject(Object.assign(Error('cancel failed'), {status:502}));
+    assert.equal(await failed,false);
+    assert.equal(store.draft.value!.error,'cancel failed');
+    assert.equal(store.draft.value!.queued.length,4);
+    assert.equal(store.draft.value!.text,'');
+    assert.equal(store.isRetracting('discard'),false);
+    for (const messageId of ['discard','later','earlier']) {
+      const restoreDraft = messageId !== 'discard';
+      const pending = store.retractQueued(messageId,{restoreDraft});
+      const request = h.pending.at(-1)!;
+      assert.equal(request.path,'/threads/a/retract');
+      assert.deepEqual(request.data,{messageId});
+      assert.equal(store.isRetracting(messageId),true);
+      assert.equal(store.canSend.value,false);
+      assert.equal(await store.retractQueued(messageId),false);
+      assert.equal(await store.retractQueued('consumed'),false);
+      assert.equal(await store.saveGoal(null),false);
+      await store.restartBackend();
+      assert.equal(h.pending.at(-1),request);
+      assert.equal(saved.get('viewer-queued:a')!.includes('retracting'),false);
+      if (messageId === 'later') store.setText('edited while waiting');
+      request.job.resolve({retracted:true,messageId});
+      assert.equal(await pending,true);
+      assert.equal(store.isRetracting(messageId),false);
+      assert.equal(store.state.toast,restoreDraft?'已撤回并放回输入框':'已撤回，未发送给模型');
+    }
+    assert.equal(draft.text,'earlier\nlater\nedited while waiting');
+    assert.equal(saved.get('viewer-draft:a'),draft.text);
+    assert.deepEqual(draft.attachments.map(a=>a.id),['shared','new','old']);
+    assert.deepEqual(draft.skills.map(s=>s.path),['shared','new','old']);
+    assert.deepEqual(draft.references.map(r=>r.id),['shared','new','old']);
+    assert.equal(saved.get('viewer-references:a'),JSON.stringify(draft.references));
+    const unknown = store.retractQueued('consumed',{restoreDraft:true});
+    h.pending.at(-1)!.job.reject(Object.assign(Error('unknown queued message'),{status:409}));
+    await tick();
+    assert.equal(h.pending.at(-1)!.path,'/threads/a/open');
+    h.pending.at(-1)!.job.resolve({...snapshot('a'),thread:live});
+    assert.equal(await unknown,false);
+    assert.equal(draft.queued.length,1);
+    const pending = store.retractQueued('consumed',{restoreDraft:true});
+    h.pending.at(-1)!.job.reject(Object.assign(Error('already consumed'),{status:409}));
+    await tick();
+    const refresh = h.pending.at(-1)!;
+    assert.equal(refresh.path,'/threads/a/open');
+    live.turns[0].items.push({id:'receipt',type:'userMessage',clientId:'consumed'});
+    refresh.job.resolve({...snapshot('a'),thread:live});
+    assert.equal(await pending,false);
+    assert.equal(draft.error,'already consumed');
+    assert.equal(draft.text,'earlier\nlater\nedited while waiting');
+    assert.equal(draft.queued.length,0);
+    assert.equal(saved.get('viewer-queued:a'),'[]');
+    assert.equal(store.isRetracting('consumed'),false);
+  } finally { h.store.dispose(); }
+});
+
+test('Codex can locally recover a queued draft only after the turn ends', async () => {
+  const queue = [{id:'q',text:'recover',turnId:'run',attachments:[],skills:[]}];
+  const live = thread('a');
+  live.capabilities = runtimeCapabilities('codex');
+  live.turns = [{id:'run',status:'inProgress',items:[]}];
+  const h = setup(null,{records:[live],saved:new Map([['viewer-queued:a',JSON.stringify(queue)]])});
+  try {
+    await select(h,'a');
+    assert.equal(await h.store.retractQueued('q'),false);
+    h.store.dismissQueued('q');
+    assert.equal(h.store.draft.value!.queued.length,1);
+    h.emit({method:'turn/completed',params:{threadId:'a',turn:{id:'run',status:'interrupted',items:[]}},seq:1});
+    h.store.dismissQueued('q',{restoreDraft:true});
+    assert.equal(h.store.draft.value!.text,'recover');
+    assert.equal(h.store.draft.value!.queued.length,0);
+    assert.equal(h.calls.some(path=>path.endsWith('/retract')),false);
+  } finally { h.store.dispose(); }
 });

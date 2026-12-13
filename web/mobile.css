@@ -85,6 +85,10 @@
 .mobile-workspace #attachments > .subtle { display: none; }
 .mobile-workspace .attachment { max-width: 100%; overflow-wrap: anywhere; }
 .mobile-workspace #approvals { margin: 0 0 8px; padding: 0; flex-shrink: 1; max-height: 32dvh; }
+.mobile-interaction:has(.approval-question) { max-height: 80%; }
+.mobile-workspace #approvals:has(.approval-question) { max-height: 56dvh; }
+.mobile-workspace .approval-question .approval-option { min-height: 44px; margin: 0; }
+.mobile-workspace .approval-question .approval-actions button { margin: 0; }
 .mobile-workspace .approval { padding: 14px; }
 .mobile-workspace .approval :is(pre, p) { overflow-wrap: anywhere; }
 .mobile-workspace .approval button { margin-top: 8px; }
