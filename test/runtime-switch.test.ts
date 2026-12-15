@@ -1,4 +1,6 @@
 import {test} from 'node:test';
+import type {TestContext} from 'node:test';
+import {HttpError} from '../server/security.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {canonicalRecord,describeRecord,handoffPacket} from '../server/handoff.ts';
@@ -190,4 +192,100 @@ test('long tool sessions retain earlier questions and answers, source pointers a
   for(const turn of ['one','two','three'])for(const text of ['question ','answer '])assert.ok(JSON.stringify(p.records).includes(text+turn));
   assert.match(JSON.stringify(p.records),/2.33\/language_server/);assert.ok(p.records.some(r=>Array.isArray(r.paths)&&r.paths.includes('src/main.rs')&&r.preview));
   assert.ok(Buffer.byteLength(JSON.stringify(p))<=48000);
+});
+
+const codexSettings:Settings={model:'codex',effort:null,mode:'default'};
+const googleSettings:Settings={...codexSettings,model:'antigravity/model'};
+const missingThread=(id:string)=>Object.assign(Error('thread not loaded: '+id),{codexRejected:true});
+const answerTurn=(text:string)=>({id:text,status:'completed',items:[{type:'agentMessage',id:'answer',text}]});
+
+async function switchFixture(t:TestContext,initial:RuntimeId='codex'){
+  const cwd=await mkdtemp('/tmp/viewer-binding-'),file=cwd+'/sessions.sqlite';
+  const root:Thread={id:initial==='codex'?'codex-empty':'agy:root',runtimeId:initial,cwd,turns:[]};
+  const sessions=new Map([[root.id,root]]),failures=new Map<string,Error>(),created:Thread[]=[];
+  const hooks={
+    load:async(id:string)=>{if(failures.has(id))throw failures.get(id);return sessions.get(id)!;},
+    create:async(runtimeId:RuntimeId,cwd:string,settings?:Settings)=>{
+      const id=(runtimeId==='codex'?'codex-':'agy:')+created.length;
+      const session:Thread={id,runtimeId,cwd,settings,turns:[]};
+      sessions.set(id,session);created.push(session);return session;
+    },
+    recover:async()=>{},ready:()=>true,authorize:async(cwd:string)=>cwd,
+  };
+  let hybrid=new HybridSessions(file,hooks);
+  t.after(async()=>{await hybrid.stop();await rm(cwd,{recursive:true,force:true});});
+  const reload=async()=>{await hybrid.stop();return hybrid=new HybridSessions(file,hooks);};
+  return {root,hybrid,created,failures,reload};
+}
+
+test('an unused initial Codex binding is replaced across restarts with all intervening history',async t=>{
+  const f=await switchFixture(t),id=f.root.id;
+  const google=await f.hybrid.selectModel(id,googleSettings);
+  google.turns=['first response','second response'].map(answerTurn);
+  f.hybrid.observe(google,true);
+  f.failures.set(id,missingThread(id));
+  const hybrid=await f.reload(),fresh=await hybrid.selectModel(id,codexSettings);
+  assert.notEqual(fresh.id,id);assert.equal(fresh.runtimeId,'codex');assert.equal(f.created.length,2);
+  assert.deepEqual(hybrid.operations(id).at(-1)?.result,{threadId:id,sessionId:fresh.id,reused:false});
+  const check=(h:HybridSessions)=>{
+    assert.equal(h.cached(id).id,id);assert.equal(h.native(id),fresh.id);assert.equal(h.logical(fresh.id),id);
+    assert.deepEqual(h.bindings(id),[fresh.id,google.id]);
+    const packet=h.pendingContext(fresh.id)!;
+    assert.match(packet,/first response.*second response/s);
+    assert.equal(JSON.parse(packet).records.length,2);
+    assert.equal(h.cached(id).turns?.length,2);
+  };
+  check(hybrid);check(await f.reload());
+});
+
+test('replacing an unused secondary Codex binding releases its old owner mapping',async t=>{
+  const {root,hybrid,failures}=await switchFixture(t,'antigravity');
+  const old=await hybrid.selectModel(root.id,codexSettings);
+  await hybrid.selectModel(root.id,googleSettings);
+  assert.equal(hybrid.logical(old.id),root.id);
+  failures.set(old.id,Object.assign(Error('no rollout found for thread id '+old.id),{codexRejected:true}));
+  const fresh=await hybrid.selectModel(root.id,codexSettings);
+  assert.notEqual(fresh.id,old.id);assert.equal(hybrid.logical(old.id),old.id);
+  assert.equal(hybrid.logical(fresh.id),root.id);assert.equal(hybrid.native(root.id),fresh.id);
+  assert.deepEqual(hybrid.bindings(root.id),[root.id,fresh.id]);
+});
+
+for(const evidence of ['delivered context','native item'] as const){
+  test('a missing Codex binding with '+evidence+' cannot be replaced',async t=>{
+    const {root,hybrid,failures,created}=await switchFixture(t,'antigravity');
+    root.turns=[answerTurn('earlier Google work')];
+    const codex=await hybrid.selectModel(root.id,codexSettings);
+    if(evidence==='delivered context')hybrid.contextDelivered(codex.id,hybrid.pendingContext(codex.id)!);
+    else codex.turns=[answerTurn('native work before context acknowledgement')];
+    await hybrid.selectModel(root.id,googleSettings);
+    const error=missingThread(codex.id);failures.set(codex.id,error);
+    await assert.rejects(hybrid.selectModel(root.id,codexSettings),e=>e===error);
+    assert.equal(created.length,1);assert.equal(hybrid.native(root.id),root.id);
+    assert.deepEqual(hybrid.bindings(root.id),[root.id,codex.id]);
+  });
+}
+
+test('an unused binding propagates offline, permission, HTTP and unconfirmed missing errors',async t=>{
+  const {root,hybrid,failures,created}=await switchFixture(t);
+  const google=await hybrid.selectModel(root.id,googleSettings);
+  for(const error of [Error('Codex is offline'),Object.assign(Error('permission denied'),{codexRejected:true}),
+    new HttpError(403,'forbidden'),Error('thread not loaded: '+root.id),Object.assign(new HttpError(403,'session not found'),{codexRejected:true})]){
+    failures.set(root.id,error);
+    await assert.rejects(hybrid.selectModel(root.id,codexSettings),e=>e===error);
+    assert.equal(created.length,1);assert.equal(hybrid.native(root.id),google.id);
+    assert.deepEqual(hybrid.bindings(root.id),[root.id,google.id]);
+  }
+});
+
+test('failed replacement configuration keeps the active session, bindings and owners unchanged',async t=>{
+  const {root,hybrid,failures,created}=await switchFixture(t,'antigravity');
+  const old=await hybrid.selectModel(root.id,codexSettings);
+  await hybrid.selectModel(root.id,googleSettings);
+  failures.set(old.id,missingThread(old.id));
+  await assert.rejects(hybrid.selectModel(root.id,codexSettings,async fresh=>{
+    assert.equal(fresh.id,created[1].id);throw Error('configuration failed');
+  }),/configuration failed/);
+  assert.equal(created.length,2);assert.equal(hybrid.native(root.id),root.id);
+  assert.deepEqual(hybrid.bindings(root.id),[root.id,old.id]);
+  assert.equal(hybrid.logical(old.id),root.id);assert.equal(hybrid.logical(created[1].id),created[1].id);
 });

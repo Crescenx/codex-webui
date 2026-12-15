@@ -343,6 +343,9 @@ export async function serve(options: { roots: string[]; dataDir: string; runtime
       } catch { /* ignore unrelated malformed metadata */ }
     }
     if (id && !threads.has(id) && adapter.isSubagent(id)) threads.set(id, { id, cwd: '', turns: [] });
+    if (id && (n.method === 'thread/closed' || (n.method === 'thread/status/changed' && object(n.params.status).type === 'notLoaded'))) {
+      resumedThreads.delete(id);
+    }
     if (n.method === 'thread/disconnected' && id) {
       resumedThreads.delete(id);
       if (n.params.status === 'unknown') {

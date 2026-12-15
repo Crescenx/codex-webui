@@ -844,7 +844,7 @@ export function createViewerStore(client = createClient(), storage: Pick<Storage
     if((runtimeForModel(settings.model)===runtimeOf(t)&&!t.nextSettings)||active.value||t.goal?.status==='active'||d.queued.length){
       setSettings(settings);return;
     }
-    d.switching=settings;
+    d.switching=settings;d.error='';
     try{
       const result=await client.request<Snapshot & {selectionOnly?:boolean}>('/threads/'+encodeURIComponent(id)+'/model',{settings,deferIdle:true,selectionOnly:true});
       if(!alive||archived.has(id))return;

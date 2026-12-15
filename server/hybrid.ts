@@ -31,6 +31,13 @@ const copy=<T>(v:T):T=>structuredClone(v);
 const fingerprint=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const isIdle=(t:Thread)=>t.status?.type!=='active'&&!t.turns?.some(v=>v.status==='inProgress')&&!t.executionUncertain;
 const supportedBinding=(b:Binding|undefined)=>b?.runtimeId==='codex'||b?.runtimeId==='antigravity'&&b.sessionId.startsWith('agy:');
+const missingNativeSession=(error:unknown)=>{
+  if(!(error instanceof Error)||error instanceof HttpError)return false;
+  const rejected=(error as Error&Obj).codexRejected===true||(error as Error&Obj).nativeRejected===true;
+  return rejected&&/thread not (?:found|loaded)|session not found|conversation not found|no rollout found for thread id|thread .+ is not materialized yet|rollout at .+ is empty$/is.test(error.message);
+};
+const hasNativeItems=(c:Conversation,sessionId:string)=>
+  (c.snapshot.turns||[]).some(turn=>turn.items.some(item=>(item.source as Obj|undefined)?.nativeSessionId===sessionId));
 const key=(v:unknown)=>{if(typeof v!=='string'||!/^[\w-]{1,128}$/.test(v))throw new HttpError(400,'需要稳定的 operationId');return v;};
 
 /** Logical conversations across runtimes; native threads and tools retain their identities. */
@@ -389,20 +396,33 @@ export class HybridSessions extends EventEmitter {
     await this.operation(c.id,randomUUID(),'model-switch',{settings},async()=>{
       if(c.active!==current.id || !this.hooks.ready(current.id))throw new HttpError(409,'会话执行状态已变化');
       this.observe(current);const count=(c.snapshot.turns||[]).reduce((n,t)=>n+t.items.length,0),from=c.bindings.find(b=>b.sessionId===c.active)!;
-      // A switch without a send must not claim that pending context was delivered.
-      if(c.pendingContext?.sessionId!==from.sessionId)from.cursor=count;
       const previous=c.bindings.find(b=>b.runtimeId===target&&supportedBinding(b));
-      selected=previous?await this.hooks.load(previous.sessionId,true):await this.hooks.create(target,current.cwd,settings);
+      let binding=previous,reused=false;
+      if(previous){
+        try{selected=await this.hooks.load(previous.sessionId,true);reused=true;}
+        catch(error){
+          if(previous.cursor!==0||hasNativeItems(c,previous.sessionId)||!missingNativeSession(error))throw error;
+          selected=await this.hooks.create(target,current.cwd,settings);binding=undefined;reused=false;
+        }
+      }else selected=await this.hooks.create(target,current.cwd,settings);
       if(!isIdle(selected))throw new HttpError(409,'目标模型会话仍在执行');
       if(configure)await configure(selected);
-      let binding=previous;
-      if(!binding){binding={runtimeId:target,sessionId:selected.id,cursor:0};c.bindings.push(binding);this.owners.set(binding.sessionId,c.id);}
+      // A switch without a send must not claim that pending context was delivered.
+      if(c.pendingContext?.sessionId!==from.sessionId)from.cursor=count;
+      if(!binding){
+        binding={runtimeId:target,sessionId:selected.id,cursor:0};
+        if(previous){
+          const index=c.bindings.indexOf(previous);if(index>=0)c.bindings[index]=binding;else c.bindings.push(binding);
+          if(previous.sessionId!==c.id)this.owners.delete(previous.sessionId);
+        }else c.bindings.push(binding);
+        this.owners.set(binding.sessionId,c.id);
+      }
       const start=binding.cursor;
       delete c.nextSettings;c.active=binding.sessionId;
       c.pendingContext=count>start?{sessionId:c.active,start,cursor:count}:undefined;
       c.handoffs.push({id:randomUUID(),from:from.runtimeId,to:target,at:Date.now(),state:'accepted',deliveredRecords:0,availableRecords:Math.max(0,count-start)});
       this.observe(selected);this.save(c,true);
-      return {threadId:c.id,sessionId:c.active,reused:!!previous};
+      return {threadId:c.id,sessionId:c.active,reused};
     });
     return selected!;
   }

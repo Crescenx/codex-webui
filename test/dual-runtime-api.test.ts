@@ -1,4 +1,6 @@
 import {test} from 'node:test';
+import type {TestContext} from 'node:test';
+import type {Thread} from '../shared/protocol.ts';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import path from 'node:path';
@@ -192,4 +194,64 @@ test('a deferred selection and explicit takeover preserve input, files and logic
     const other=(await http('/threads',{cwd:dir,model:'mock'})).thread.id;
     await assert.rejects(c.call('mock/context',{threadId:other,name:'read_attachment',arguments:{id:big}}),/未附加/);
   }finally{await app.stop();await rm(dir,{recursive:true,force:true});}
+});
+
+async function unloadFixture(t:TestContext){
+  const dir=await mkdtemp('/tmp/viewer-unload-');
+  const make=()=>new Recording({command:process.execPath,args:[path.resolve('test/fake-codex.ts')]});
+  const codex=make(),google=make();
+  const app=await serve({roots:[dir],dataDir:dir+'/data',runtimeDir:dir+'/run',port:0,adapter:codex,antigravity:google});
+  t.after(async()=>{await app.stop();await rm(dir,{recursive:true,force:true});});
+  const cookie=(await fetch(app.launchUrl,{redirect:'manual'})).headers.get('set-cookie')!.split(';')[0];
+  const post=async(route:string,body:Obj)=>{
+    const r=await fetch(app.origin+'/api/threads'+route,{method:'POST',headers:{cookie,origin:app.origin,'content-type':'application/json'},body:JSON.stringify(body)});
+    const value=await r.json();assert.ok(r.ok,JSON.stringify(value));return value;
+  };
+  const root:Thread=(await post('',{cwd:dir,model:'mock'})).thread;
+  const send=async(text:string,model='mock')=>{
+    await post('/'+root.id+'/turns',{text,attachments:[],settings:{model,effort:null,mode:'default'}});
+    const native=app.hybrid.native(root.id),backend=native.startsWith('agy:')?google:codex;
+    await until(async()=>((await backend.call('thread/read',{threadId:native.replace(/^agy:/,'')})).thread as Thread).status?.type==='idle');
+    return native;
+  };
+  const open=async():Promise<Thread>=>(await post('/'+root.id+'/open',{})).thread;
+  return {codex,root,send,open};
+}
+
+test('HTTP switch back replaces an unloaded empty Codex thread and reopens the merged transcript',async t=>{
+  const {codex,root,send,open}=await unloadFixture(t);
+  assert.equal(root.turns?.length,0);
+  const google=await send('first Google work','antigravity/mock');
+  assert.match(google,/^agy:/);
+  await codex.call('mock/threadReadError',{threadId:root.id,error:{code:-32600,message:'thread not loaded: '+root.id}});
+  codex.emit('notice',{method:'thread/closed',params:{threadId:root.id}});
+  const offset=codex.calls.length;
+  const fresh=await send('continue in Codex');
+  assert.notEqual(fresh,root.id);
+  const calls=codex.calls.slice(offset);
+  assert.ok(calls.some(c=>c.method==='thread/read'&&c.params.threadId===root.id));
+  assert.equal(calls.filter(c=>c.method==='thread/start'&&!c.params.ephemeral).length,1);
+  const input=calls.find(c=>c.method==='turn/start'&&c.params.threadId===fresh)!.params;
+  assert.match(JSON.stringify(input.additionalContext),/first Google work/);
+  const merged=await open();
+  assert.equal(merged.id,root.id);assert.equal(merged.hybrid?.activeSessionId,fresh);
+  assert.deepEqual(merged.turns?.map(turn=>turn.items.find(i=>i.type==='userMessage')?.content?.[0].text),['first Google work','continue in Codex']);
+  assert.ok(merged.turns!.every(turn=>turn.status==='completed'&&turn.items.some(i=>i.type==='agentMessage'&&i.text)));
+});
+
+test('closed and notLoaded notices each require a new Codex resume before continuing',async t=>{
+  const {codex,root,send,open}=await unloadFixture(t);
+  await send('first Codex turn');
+  const threadId=root.id;
+  const callsSince=(offset:number)=>codex.calls.slice(offset).filter(c=>c.params.threadId===threadId&&
+    (c.method==='turn/start'||c.method==='thread/resume')).map(c=>c.method);
+  let offset=codex.calls.length;
+  codex.emit('notice',{method:'thread/closed',params:{threadId}});
+  assert.equal((await open()).turns?.[0].status,'completed');
+  assert.deepEqual(callsSince(offset),['thread/resume']);
+  offset=codex.calls.length;
+  codex.emit('notice',{method:'thread/status/changed',params:{threadId,status:{type:'notLoaded'}}});
+  assert.equal(await send('second Codex turn'),threadId);
+  assert.deepEqual(callsSince(offset),['thread/resume','turn/start']);
+  assert.equal((await open()).turns?.length,2);
 });
